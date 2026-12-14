@@ -2415,6 +2415,8 @@ export function repoInterceptServerData(
 }
 
 function repoOnConnectStatus(repo: Repo, connectStatus: boolean): void {
+  // Writer eligibility follows the live connection (see setConnected).
+  repo.persistence_?.setConnected(connectStatus);
   // The .info/connected flip rides infoSyncTree_ — independent of any data
   // ingest — and must stay immediate either way.
   repoUpdateInfo(repo, 'connected', connectStatus);
