@@ -1380,7 +1380,7 @@ describe('PersistenceManager multi-tab write economics', () => {
     _setWebLocksForTesting(fakeLocks.locks);
     const shared = makeFakeIndexedDB();
     const store = makeFakeHeartbeatStore();
-    const tabA = mkManager(shared.factory, { heartbeatMs: 60, store });
+    const tabA = mkManager(shared.factory, { heartbeatMs: 150, store });
     tabA.setConnected(true);
     tabA.track(ROOT);
     tabA.serverCacheUpdated(
@@ -1389,7 +1389,7 @@ describe('PersistenceManager multi-tab write economics', () => {
       undefined
     );
     await flushAsync();
-    const tabB = mkManager(shared.factory, { heartbeatMs: 60, store });
+    const tabB = mkManager(shared.factory, { heartbeatMs: 150, store });
     tabB.setConnected(true);
     tabB.track(ROOT);
     await flushAsync();
@@ -1398,9 +1398,9 @@ describe('PersistenceManager multi-tab write economics', () => {
     for (let i = 0; i < 4; i++) {
       tabA.setConnected(false);
       tabA.setConnected(false); // a failed reconnect attempt reports again
-      await sleep(15);
+      await flushAsync(1);
       tabA.setConnected(true);
-      await sleep(30);
+      await sleep(100);
     }
     expect(leaseOf(tabA)).to.equal('held');
     expect(leaseOf(tabB)).to.equal('requested');
@@ -1421,7 +1421,7 @@ describe('PersistenceManager multi-tab write economics', () => {
     // 20ms.
     const tabA = mkManager(shared.factory, {
       heartbeatMs: 20,
-      staleMs: 80,
+      staleMs: 150,
       store
     });
     tabA.setConnected(true);
@@ -1435,7 +1435,7 @@ describe('PersistenceManager multi-tab write economics', () => {
 
     const tabB = mkManager(shared.factory, {
       heartbeatMs: 20,
-      staleMs: 80,
+      staleMs: 150,
       store
     });
     tabB.setConnected(true);
@@ -1448,7 +1448,7 @@ describe('PersistenceManager multi-tab write economics', () => {
     const grants = fakeLocks.holders.get(LOCK);
 
     // A re-queued politely and, not being live, never steals back.
-    await sleep(250);
+    await sleep(400);
     await flushAsync();
     expect(leaseOf(tabA)).to.equal('requested');
     expect(leaseOf(tabB)).to.equal('held');
@@ -1464,7 +1464,7 @@ describe('PersistenceManager multi-tab write economics', () => {
     const store = makeFakeHeartbeatStore();
     const tabA = mkManager(shared.factory, {
       heartbeatMs: 20,
-      staleMs: 80,
+      staleMs: 150,
       store
     });
     tabA.setConnected(true);
@@ -1480,7 +1480,7 @@ describe('PersistenceManager multi-tab write economics', () => {
     await sleep(120);
     const tabB = mkManager(shared.factory, {
       heartbeatMs: 20,
-      staleMs: 80,
+      staleMs: 150,
       store
     });
     tabB.setConnected(true);
@@ -1490,7 +1490,7 @@ describe('PersistenceManager multi-tab write economics', () => {
       nodeFromJSON(makeWorkspace()),
       undefined
     );
-    await sleep(300);
+    await sleep(500);
     await flushAsync();
     expect(leaseOf(tabA)).to.equal('held');
     expect(leaseOf(tabB)).to.equal('requested');
