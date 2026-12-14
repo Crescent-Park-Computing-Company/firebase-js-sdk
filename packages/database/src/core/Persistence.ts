@@ -1439,16 +1439,18 @@ export class PersistenceManager {
           this.armWriteWindowIfPending_(pathString);
           return;
         }
-        // No pending tree: every update since tracking was identical to the
-        // restored baseline (serverCacheUpdated skips those), so that
-        // baseline IS the live server tree. It becomes the tree to write.
-        const sync = this.rootSync_.get(pathString);
+        // No pending tree, yet the root is live: the listen certified the
+        // restored baseline on THIS connection and nothing changed since
+        // (serverCacheUpdated skips identical trees), so that baseline IS
+        // the live server tree, and it becomes the tree to write. A root
+        // not certified on the current connection writes nothing here; its
+        // listen response will bring the authoritative tree.
         if (
           !this.latest_.has(pathString) &&
           baseline !== undefined &&
           baseline.rootNode !== null &&
-          sync !== undefined &&
-          sync.syncedAt >= sync.trackedAt
+          this.connectedSince_ !== null &&
+          this.notLiveSince_(pathString) === null
         ) {
           this.latest_.set(pathString, {
             node: baseline.rootNode,

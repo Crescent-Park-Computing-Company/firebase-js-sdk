@@ -1518,6 +1518,7 @@ describe('PersistenceManager multi-tab write economics', () => {
       // B restored the stored generation and its listen only certified it:
       // B holds no pending tree at all.
       const tabB = mkManager(shared.factory);
+      tabB.setConnected(true);
       tabB.track(ROOT);
       const restored = (await tabB.restoreForListen(ROOT)).record!.node;
       tabB.serverCacheUpdated(ROOT_PATH, restored, []);
@@ -1572,6 +1573,47 @@ describe('PersistenceManager multi-tab write economics', () => {
     ).to.not.equal('other-tab-9');
     await expectSelfContainedAndEqual(shared.factory, shared.data, workspace);
     replaced.tabB.dispose();
+  });
+
+  it('a reconnected follower whose root is not yet certified on the new connection never writes its old baseline over a newer generation', async () => {
+    const fakeLocks = makeFakeWebLocks();
+    _setWebLocksForTesting(fakeLocks.locks);
+    const shared = makeFakeIndexedDB();
+    const tabA = mkManager(shared.factory, { heartbeatMs: 20 });
+    tabA.setConnected(true);
+    tabA.track(ROOT);
+    let treeA: Node = nodeFromJSON(makeWorkspace());
+    tabA.serverCacheUpdated(ROOT_PATH, treeA, undefined);
+    await tabA.flushNow(ROOT);
+    await flushAsync();
+
+    // B restores G1 and its listen certifies it on connection C1.
+    const tabB = mkManager(shared.factory, { heartbeatMs: 20 });
+    tabB.setConnected(true);
+    tabB.track(ROOT);
+    const g1 = (await tabB.restoreForListen(ROOT)).record!.node;
+    tabB.serverCacheUpdated(ROOT_PATH, g1, []);
+
+    // B's connection drops long enough to lose eligibility; A commits G2.
+    tabB.setConnected(false);
+    await waitFor(() => leaseOf(tabB) === undefined);
+    treeA = treeA.updateChild(new Path(CHURN_REL), nodeFromJSON('g2'));
+    tabA.serverCacheUpdated(ROOT_PATH, treeA, [CHURN_REL.split('/')]);
+    await tabA.flushNow(ROOT);
+    await flushAsync();
+    const g2 = (shared.data.get(MANIFEST_KEY) as { revision: string }).revision;
+
+    // B reconnects (C2) and is granted before its listen answers.
+    tabB.setConnected(true);
+    tabA.dispose();
+    await waitFor(() => leaseOf(tabB) === 'held');
+    await sleep(30);
+    await flushAsync(30);
+    expect(
+      (shared.data.get(MANIFEST_KEY) as { revision: string }).revision
+    ).to.equal(g2, 'an uncertified baseline must not be written');
+    await expectSelfContainedAndEqual(shared.factory, shared.data, treeA);
+    tabB.dispose();
   });
 
   it('heartbeat stamps carry liveness and stay readable by the old parser; a clean release still removes only its own stamp', async () => {
