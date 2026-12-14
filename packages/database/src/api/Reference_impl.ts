@@ -1023,6 +1023,11 @@ function addEventListener(
     callback = onceCallback;
   }
 
+  const persistentPriority =
+    typeof options?.persistent === 'object' &&
+    options.persistent.priority === 'pinned'
+      ? 'pinned'
+      : 'normal';
   let persistenceReleased = false;
   const releasePersistence = options?.persistent
     ? () => {
@@ -1032,14 +1037,19 @@ function addEventListener(
         persistenceReleased = true;
         query._repo.persistence_?.setPersistentPath(
           query._path.toString(),
-          false
+          false,
+          persistentPriority
         );
       }
     : undefined;
   if (options?.persistent) {
     // Select before adding the registration: the first registration starts
     // the wire listen synchronously, and persistence must already own it.
-    query._repo.persistence_?.setPersistentPath(query._path.toString(), true);
+    query._repo.persistence_?.setPersistentPath(
+      query._path.toString(),
+      true,
+      persistentPriority
+    );
   }
 
   const callbackContext = new CallbackContext(
