@@ -18038,7 +18038,11 @@ function repoAbortTransactionsOnNode(repo, node) {
         let events = [];
         let lastSent = -1;
         for (let i = 0; i < queue.length; i++) {
-            if (queue[i].status === 3 /* TransactionStatus.SENT_NEEDS_ABORT */) ;
+            if (queue[i].status === 3 /* TransactionStatus.SENT_NEEDS_ABORT */) {
+                util.assert(lastSent === i - 1, 'All SENT_NEEDS_ABORT items should be at beginning of queue.');
+                // Keep waiting for the outstanding response to clean up this transaction.
+                lastSent = i;
+            }
             else if (queue[i].status === 1 /* TransactionStatus.SENT */) {
                 util.assert(lastSent === i - 1, 'All SENT items should be at beginning of queue.');
                 lastSent = i;

@@ -4,7 +4,7 @@ import { stringify, jsonEval, contains, assert, isNodeSdk, stringToByteArray, Sh
 import { Logger, LogLevel } from '@firebase/logger';
 
 const name = "@firebase/database";
-const version = "1.1.3-cache-seeding.92";
+const version = "1.1.3-cache-seeding.93";
 
 /**
  * @license
@@ -18029,7 +18029,11 @@ function repoAbortTransactionsOnNode(repo, node) {
         let events = [];
         let lastSent = -1;
         for (let i = 0; i < queue.length; i++) {
-            if (queue[i].status === 3 /* TransactionStatus.SENT_NEEDS_ABORT */) ;
+            if (queue[i].status === 3 /* TransactionStatus.SENT_NEEDS_ABORT */) {
+                assert(lastSent === i - 1, 'All SENT_NEEDS_ABORT items should be at beginning of queue.');
+                // Keep waiting for the outstanding response to clean up this transaction.
+                lastSent = i;
+            }
             else if (queue[i].status === 1 /* TransactionStatus.SENT */) {
                 assert(lastSent === i - 1, 'All SENT items should be at beginning of queue.');
                 lastSent = i;
