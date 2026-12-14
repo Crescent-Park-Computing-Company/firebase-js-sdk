@@ -1446,10 +1446,15 @@ export class PersistenceManager {
         const pendingChanges =
           latest !== undefined &&
           (baseline === undefined || latest.node !== baseline.rootNode);
-        return this.adoptCommittedBaseline_(
-          pathString,
-          stored === null || pendingChanges
-        );
+        const rearm = stored === null || pendingChanges;
+        if (!rearm && latest !== undefined) {
+          // The pending tree is the old baseline itself: drop it, or a
+          // window armed earlier (reconnect, pagehide) would write it over
+          // the adopted generation. An update landing from here on is a
+          // new entry and writes normally.
+          this.latest_.delete(pathString);
+        }
+        return this.adoptCommittedBaseline_(pathString, rearm);
       })
     );
   }

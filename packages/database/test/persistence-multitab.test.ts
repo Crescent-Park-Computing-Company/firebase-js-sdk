@@ -1626,6 +1626,55 @@ describe('PersistenceManager multi-tab write economics', () => {
     tabB.dispose();
   });
 
+  it('a reconnected holder with an unchanged tree never writes it over a newer generation, even from a window armed before the grant', async () => {
+    const fakeLocks = makeFakeWebLocks();
+    _setWebLocksForTesting(fakeLocks.locks);
+    const shared = makeFakeIndexedDB();
+    // A writes G1; its latest tree stays G1 (nothing pending).
+    const tabA = mkManager(shared.factory, { heartbeatMs: 20 });
+    tabA.setConnected(true);
+    tabA.track(ROOT);
+    const g1: Node = nodeFromJSON(makeWorkspace());
+    tabA.serverCacheUpdated(ROOT_PATH, g1, undefined);
+    await tabA.flushNow(ROOT);
+    await flushAsync();
+
+    // A goes down; B takes the lease and stores a newer G2.
+    const tabB = mkManager(shared.factory, { heartbeatMs: 20 });
+    tabB.setConnected(true);
+    tabB.track(ROOT);
+    tabA.setConnected(false);
+    await waitFor(() => leaseOf(tabB) === 'held');
+    const g2 = g1.updateChild(new Path(CHURN_REL), nodeFromJSON('g2'));
+    tabB.serverCacheUpdated(ROOT_PATH, g2, undefined);
+    await tabB.flushNow(ROOT);
+    await flushAsync();
+    const g2Revision = (shared.data.get(MANIFEST_KEY) as { revision: string })
+      .revision;
+
+    // A reconnects (which arms its write window) and is granted before its
+    // listen answers; then a lifecycle flush fires too.
+    tabA.setConnected(true);
+    tabB.dispose();
+    await waitFor(() => leaseOf(tabA) === 'held');
+    await sleep(30);
+    await flushAsync(30);
+    await tabA.flushNow(ROOT);
+    await flushAsync(30);
+    expect(
+      (shared.data.get(MANIFEST_KEY) as { revision: string }).revision
+    ).to.equal(g2Revision, 'the unchanged G1 tree must not overwrite G2');
+    await expectSelfContainedAndEqual(shared.factory, shared.data, g2);
+
+    // Fresh server data still writes, as a full generation.
+    const g3 = g2.updateChild(new Path(CHURN_REL), nodeFromJSON('g3'));
+    tabA.serverCacheUpdated(ROOT_PATH, g3, [CHURN_REL.split('/')]);
+    await tabA.flushNow(ROOT);
+    await flushAsync(30);
+    await expectSelfContainedAndEqual(shared.factory, shared.data, g3);
+    tabA.dispose();
+  });
+
   it('heartbeat stamps carry liveness and stay readable by the old parser; a clean release still removes only its own stamp', async () => {
     const fakeLocks = makeFakeWebLocks();
     _setWebLocksForTesting(fakeLocks.locks);
