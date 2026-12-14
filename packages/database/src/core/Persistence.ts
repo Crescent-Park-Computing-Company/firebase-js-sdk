@@ -1404,10 +1404,12 @@ export class PersistenceManager {
    * committed since, or the stored record may be gone (another tab's sweep
    * evicts roots that tab does not track). flush_ skips a tree identical to
    * its baseline for PERSISTENCE_REFRESH_AGE_MS without reading storage, so
-   * on a quiet root a missing record would stay missing until new data
-   * arrived. One manifest read per grant, inside the root's queue: a match
-   * keeps the baseline; anything else adopts what is stored (or its
-   * absence), which re-stages the whole root in the next write window.
+   * a missing record would stay missing until new data arrived. One
+   * manifest read per grant, inside the root's queue: a match keeps the
+   * baseline. Otherwise the stored state (or its absence) is adopted, and
+   * the pending tree is written in the next window when the slot is empty
+   * or the tree has changes the baseline lacks; a tree with no new data is
+   * never written over another existing generation (that one may be newer).
    */
   private verifyBaselineOnGrant_(pathString: string): void {
     if (!this.lastFlush_.has(pathString)) {
@@ -1416,9 +1418,9 @@ export class PersistenceManager {
     }
     const key = this.key_(pathString);
     void this.enqueue_(pathString, () =>
-      this.withStore_<PersistedManifest | null>(
+      this.withStore_<PersistedManifest | null | 'failed'>(
         'readonly',
-        null,
+        'failed',
         (store, done) => {
           const req = store.get(key);
           req.onsuccess = () => {
@@ -1430,36 +1432,24 @@ export class PersistenceManager {
           return;
         }
         const baseline = this.lastFlush_.get(pathString);
+        const latest = this.latest_.get(pathString);
         if (
-          baseline !== undefined &&
-          structurallyValidManifest(stored) &&
-          stored.revision === baseline.revision &&
-          stored.authScope === this.authScope_
+          stored === 'failed' ||
+          (baseline !== undefined &&
+            structurallyValidManifest(stored) &&
+            stored.revision === baseline.revision &&
+            stored.authScope === this.authScope_)
         ) {
           this.armWriteWindowIfPending_(pathString);
           return;
         }
-        // No pending tree, yet the root is live: the listen certified the
-        // restored baseline on THIS connection and nothing changed since
-        // (serverCacheUpdated skips identical trees), so that baseline IS
-        // the live server tree, and it becomes the tree to write. A root
-        // not certified on the current connection writes nothing here; its
-        // listen response will bring the authoritative tree.
-        if (
-          !this.latest_.has(pathString) &&
-          baseline !== undefined &&
-          baseline.rootNode !== null &&
-          this.connectedSince_ !== null &&
-          this.notLiveSince_(pathString) === null
-        ) {
-          this.latest_.set(pathString, {
-            node: baseline.rootNode,
-            revision:
-              this.instanceId_ + '-' + (++this.writeCounter_).toString(36),
-            authScope: this.authScope_
-          });
-        }
-        return this.adoptCommittedBaseline_(pathString);
+        const pendingChanges =
+          latest !== undefined &&
+          (baseline === undefined || latest.node !== baseline.rootNode);
+        return this.adoptCommittedBaseline_(
+          pathString,
+          stored === null || pendingChanges
+        );
       })
     );
   }
@@ -3195,7 +3185,10 @@ export class PersistenceManager {
    * between attempts (the multi-tab thrash the write leases exist to
    * prevent, kept bounded here for lease-less environments too).
    */
-  private adoptCommittedBaseline_(pathString: string): Promise<void> {
+  private adoptCommittedBaseline_(
+    pathString: string,
+    rearm = true
+  ): Promise<void> {
     const key = this.key_(pathString);
     return this.withStore_<PersistedManifest | null>(
       'readonly',
@@ -3242,7 +3235,11 @@ export class PersistenceManager {
       // the tree and lease alive past untrack (this matches the pre-lease
       // behavior, whose drain retry always found latest_ already released).
       this.flushPending_.delete(pathString);
-      this.armWriteWindowIfPending_(pathString);
+      // False only from a grant whose tree has no new data while another
+      // generation is stored (verifyBaselineOnGrant_).
+      if (rearm) {
+        this.armWriteWindowIfPending_(pathString);
+      }
     });
   }
 

@@ -1499,38 +1499,38 @@ describe('PersistenceManager multi-tab write economics', () => {
     tabB.dispose();
   });
 
-  it('a new holder rewrites a stored record that vanished or was replaced, without new data; a matching record is left alone', async () => {
+  it('a re-granted holder rewrites its record when it vanished, without new data; it never rewrites an unchanged tree over another generation', async () => {
     const fakeLocks = makeFakeWebLocks();
     _setWebLocksForTesting(fakeLocks.locks);
     const shared = makeFakeIndexedDB();
     const workspace = nodeFromJSON(makeWorkspace());
 
-    const runHandoff = async (
+    // A writes G1 and keeps it as its baseline AND its latest tree (the
+    // stuck holder's state in the field: nothing pending, last flush old).
+    // A then loses the lease to B, the record is damaged, B leaves, and A
+    // is granted again with no new data.
+    const regrant = async (
       damage: (() => void) | null
-    ): Promise<{ wrote: boolean; tabB: PersistenceManager }> => {
-      const tabA = mkManager(shared.factory);
+    ): Promise<{ wrote: boolean; tabA: PersistenceManager }> => {
+      const tabA = mkManager(shared.factory, { heartbeatMs: 20 });
+      tabA.setConnected(true);
       tabA.track(ROOT);
       tabA.serverCacheUpdated(ROOT_PATH, workspace, undefined);
       await tabA.flushNow(ROOT);
       await flushAsync();
-      expect(leaseOf(tabA)).to.equal('held');
-
-      // B restored the stored generation and its listen only certified it:
-      // B holds no pending tree at all.
-      const tabB = mkManager(shared.factory);
+      const tabB = mkManager(shared.factory, { heartbeatMs: 20 });
       tabB.setConnected(true);
-      tabB.track(ROOT);
-      const restored = (await tabB.restoreForListen(ROOT)).record!.node;
-      tabB.serverCacheUpdated(ROOT_PATH, restored, []);
-      expect(leaseOf(tabB)).to.equal('requested');
-
+      tabB.track(ROOT); // no tree: B never writes
+      tabA.setConnected(false);
+      await waitFor(() => leaseOf(tabB) === 'held');
       damage?.();
       const before = shared.data.get(MANIFEST_KEY) as
         | { revision: string }
         | undefined;
       const writeThroughs0 = persistenceStats.writeThroughs;
-      tabA.dispose(); // A leaves; B is granted
-      await waitFor(() => leaseOf(tabB) === 'held');
+      tabA.setConnected(true);
+      tabB.dispose();
+      await waitFor(() => leaseOf(tabA) === 'held');
       await sleep(30);
       await flushAsync(30);
       const after = shared.data.get(MANIFEST_KEY) as
@@ -1540,39 +1540,49 @@ describe('PersistenceManager multi-tab write economics', () => {
         wrote:
           persistenceStats.writeThroughs !== writeThroughs0 ||
           after?.revision !== before?.revision,
-        tabB
+        tabA
       };
     };
-
-    // 1. Intact record: the grant reads the manifest, finds its own
-    //    baseline, and writes nothing.
-    const intact = await runHandoff(null);
-    expect(intact.wrote).to.equal(false, 'a matching record is not rewritten');
-    intact.tabB.dispose();
-
-    // 2. The record vanished (another tab's sweep evicted it).
-    const vanished = await runHandoff(() => {
+    const clear = () => {
       for (const key of [...shared.data.keys()]) {
         if (key === MANIFEST_KEY || key.startsWith(MANIFEST_KEY + '#')) {
           shared.data.delete(key);
         }
       }
-    });
+    };
+
+    // 1. Intact record: the grant reads the manifest and writes nothing.
+    const intact = await regrant(null);
+    expect(intact.wrote).to.equal(false, 'a matching record is not rewritten');
+    intact.tabA.dispose();
+
+    // 2. The record vanished (another tab's sweep evicted it): rewritten.
+    clear();
+    const vanished = await regrant(clear);
     expect(vanished.wrote).to.equal(true);
     await expectSelfContainedAndEqual(shared.factory, shared.data, workspace);
-    vanished.tabB.dispose();
+    vanished.tabA.dispose();
 
-    // 3. The record was replaced by a generation B's baseline does not name.
-    const replaced = await runHandoff(() => {
+    // 3. Another generation is stored: A's unchanged tree may be older, so
+    //    A only adopts it; A's next real update stages a full generation.
+    clear();
+    const replaced = await regrant(() => {
       const manifest = shared.data.get(MANIFEST_KEY) as Record<string, unknown>;
       shared.data.set(MANIFEST_KEY, { ...manifest, revision: 'other-tab-9' });
     });
-    expect(replaced.wrote).to.equal(true);
+    expect(replaced.wrote).to.equal(false);
+    const next = workspace.updateChild(
+      new Path(CHURN_REL),
+      nodeFromJSON('after-regrant')
+    );
+    replaced.tabA.serverCacheUpdated(ROOT_PATH, next, [CHURN_REL.split('/')]);
+    await replaced.tabA.flushNow(ROOT);
+    await flushAsync(30);
     expect(
       (shared.data.get(MANIFEST_KEY) as { revision: string }).revision
     ).to.not.equal('other-tab-9');
-    await expectSelfContainedAndEqual(shared.factory, shared.data, workspace);
-    replaced.tabB.dispose();
+    await expectSelfContainedAndEqual(shared.factory, shared.data, next);
+    replaced.tabA.dispose();
   });
 
   it('a reconnected follower whose root is not yet certified on the new connection never writes its old baseline over a newer generation', async () => {
