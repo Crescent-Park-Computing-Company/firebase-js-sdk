@@ -735,6 +735,13 @@ export class PersistenceManager {
    * their flushes are skipped without re-planning the tree.
    */
   private oversized_ = new Set<string>();
+  /**
+   * Roots whose LAST persistent registration was pinned when it left: the
+   * untrack's final flush still writes under the pinned policy (navigating
+   * away from a pinned root must not demote or drop its last snapshot).
+   * Cleared by the next selection of the root.
+   */
+  private departingPinned_ = new Set<string>();
   /** Active selected roots currently flowing through persistence. */
   private trackedRoots_ = new Set<string>();
   /**
@@ -1086,24 +1093,42 @@ export class PersistenceManager {
     return this.pinnedRoots_.has(pathString);
   }
 
+  /** The policy a write of this root follows (see departingPinned_). */
+  private writesPinned_(pathString: string): boolean {
+    return (
+      this.pinnedRoots_.has(pathString) || this.departingPinned_.has(pathString)
+    );
+  }
+
   setPersistentPath(
     pathString: string,
     enabled: boolean,
     priority: PersistencePriority = 'normal'
   ): void {
+    if (enabled) {
+      this.departingPinned_.delete(pathString);
+    }
     if (priority === 'pinned') {
       const pinned = this.pinnedRoots_.get(pathString) ?? 0;
+      const finalSelection =
+        !enabled && (this.persistentRoots_.get(pathString) ?? 0) <= 1;
       if (enabled) {
         this.pinnedRoots_.set(pathString, pinned + 1);
       } else if (pinned <= 1) {
         this.pinnedRoots_.delete(pathString);
+        if (finalSelection && pinned === 1) {
+          this.departingPinned_.add(pathString);
+        }
       } else {
         this.pinnedRoots_.set(pathString, pinned - 1);
       }
-      if (this.pinnedRoots_.has(pathString) !== pinned > 0) {
-        // The root changed class: a pinned root may be stored whatever its
-        // size, and the manifest should carry the new class.
-        this.oversized_.delete(pathString);
+      if (!finalSelection && this.pinnedRoots_.has(pathString) !== pinned > 0) {
+        // The root changed class while selected: a pinned root may be stored
+        // whatever its size (re-arm the write a skipped oversized root
+        // never got), and the manifest should carry the new class.
+        if (this.oversized_.delete(pathString)) {
+          this.armWriteWindowIfPending_(pathString);
+        }
         if (this.trackedRoots_.has(pathString)) {
           this.pendingTouches_.add(pathString);
           this.scheduleTouch_();
@@ -1610,7 +1635,7 @@ export class PersistenceManager {
           let changed = false;
           const at = this.accessAt_.get(pathString) ?? 0;
           if (
-            !(typeof current.lastAccessAt === 'number') ||
+            typeof current.lastAccessAt !== 'number' ||
             current.lastAccessAt < at
           ) {
             next.lastAccessAt = at;
@@ -3316,7 +3341,7 @@ export class PersistenceManager {
       // re-enters the ordinary write window for this root.
       return Promise.resolve();
     }
-    if (this.oversized_.has(pathString) && !this.isPinnedPath(pathString)) {
+    if (this.oversized_.has(pathString) && !this.writesPinned_(pathString)) {
       // Too large to store unpinned (see finishFlush_); not re-planned.
       return Promise.resolve();
     }
@@ -3572,7 +3597,7 @@ export class PersistenceManager {
     const now = Date.now();
     const key = this.key_(pathString);
     const estimatedBytes = rebuilt.reduce((sum, range) => sum + range.size, 0);
-    const pinned = this.isPinnedPath(pathString);
+    const pinned = this.writesPinned_(pathString);
     if (
       !pinned &&
       estimatedBytes > this.cacheMaxBytes_ * PERSISTENCE_MAX_UNPINNED_ROOT_RATIO

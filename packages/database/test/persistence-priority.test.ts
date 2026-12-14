@@ -429,6 +429,66 @@ describe('persistence cache priorities', () => {
     m.dispose();
   });
 
+  it('the last pinned unsubscribe keeps the pinned policy for the final flush', async () => {
+    const { factory, data } = makeFakeIndexedDB();
+    const m = manager(factory, 4 * MB);
+    const path = new Path('own');
+    m.setPersistentPath(path.toString(), true, 'pinned');
+    m.track(path.toString());
+    // The initial write window is still pending when the user navigates
+    // away: the final flush must store the 3 MB root as pinned.
+    m.serverCacheUpdated(path, nodeFromJSON(big('o', 3)));
+    m.setPersistentPath(path.toString(), false, 'pinned');
+    expect(m.isPersistentPath(path.toString())).to.equal(false);
+    await flushAsync();
+    await flushAsync();
+    expect(manifest(data, 'own')?.priority).to.equal('pinned');
+    m.dispose();
+  });
+
+  it('the last pinned unsubscribe keeps a pending incremental update pinned', async () => {
+    const { factory, data } = makeFakeIndexedDB();
+    const m = manager(factory, 4 * MB);
+    const path = new Path('own');
+    m.setPersistentPath(path.toString(), true, 'pinned');
+    m.track(path.toString());
+    const first = nodeFromJSON(big('o', 3));
+    m.serverCacheUpdated(path, first);
+    await m.flushNow(path.toString());
+    await flushAsync();
+    const firstRevision = manifest(data, 'own').revision;
+    m.serverCacheUpdated(
+      path,
+      first.updateChild(new Path('extra'), nodeFromJSON(1)),
+      [['extra']]
+    );
+    m.setPersistentPath(path.toString(), false, 'pinned');
+    await flushAsync();
+    await flushAsync();
+    const last = manifest(data, 'own');
+    expect(last.revision).to.not.equal(firstRevision);
+    expect(last.priority).to.equal('pinned');
+    m.dispose();
+  });
+
+  it('pinning a tracked root skipped as oversized stores its snapshot without new data', async () => {
+    const { factory, data } = makeFakeIndexedDB();
+    const m = manager(factory, 4 * MB);
+    const path = new Path('own');
+    m.setPersistentPath(path.toString(), true);
+    m.track(path.toString());
+    m.serverCacheUpdated(path, nodeFromJSON(big('o', 3)));
+    await m.flushNow(path.toString());
+    await flushAsync();
+    expect(stored(data, 'own')).to.equal(false);
+
+    m.setPersistentPath(path.toString(), true, 'pinned');
+    await flushAsync();
+    await flushAsync();
+    expect(manifest(data, 'own')?.priority).to.equal('pinned');
+    m.dispose();
+  });
+
   it('opening a root stamps lastAccessAt and priority without moving the revision', async () => {
     const { factory, data } = makeFakeIndexedDB();
     const now = Date.now();
