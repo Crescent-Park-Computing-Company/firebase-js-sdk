@@ -30,6 +30,7 @@ export {
   Query,
   DatabaseReference,
   ListenOptions,
+  PersistentListenOptions,
   Unsubscribe,
   ThenableReference
 } from './api/Reference';
@@ -86,6 +87,7 @@ export {
   setPersistenceAuthScope
 } from './api/Database';
 export { consumePersistedMaterialization } from './api/Reference_impl';
+export type { PersistenceSettings } from './api/Database';
 export type {
   ListenOutcome,
   ListenOutcomeMode,

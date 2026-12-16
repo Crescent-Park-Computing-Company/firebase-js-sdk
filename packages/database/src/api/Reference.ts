@@ -137,8 +137,24 @@ export interface ListenOptions {
    * reference-counted across registrations and released automatically when
    * this registration is removed, including `off()`, `onlyOnce`, and server
    * cancellation paths.
+   *
+   * `{ priority: 'pinned' }` (see {@link PersistentListenOptions}) keeps the
+   * root out of the ordinary cache pool's eviction; `true` is the same as
+   * `{ priority: 'normal' }`.
    */
-  readonly persistent?: boolean;
+  readonly persistent?: boolean | PersistentListenOptions;
+}
+
+/** How a `persistent` listener's root is kept in the IndexedDB cache. */
+export interface PersistentListenOptions {
+  /**
+   * `'normal'` (default): the root shares the cache pool with every other
+   * root and is evicted least recently opened first. `'pinned'`: the root is
+   * never evicted to make room in the pool, in any tab; pinned roots have
+   * their own size cap, past which the least recently opened pinned root is
+   * evicted. Unpinned roots larger than half the pool are not stored.
+   */
+  readonly priority?: 'normal' | 'pinned';
 }
 
 export interface ReferenceConstructor {

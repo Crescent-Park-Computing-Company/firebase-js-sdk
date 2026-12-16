@@ -141,6 +141,34 @@ function writeSchemaMarker(): void {
 export const PERSISTENCE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 
 export const PERSISTENCE_MAX_CACHE_BYTES = 100 * 1024 * 1024;
+/**
+ * Default byte cap for PINNED roots (`{ persistent: { priority: 'pinned' } }`).
+ * Pinned roots are not part of the PERSISTENCE_MAX_CACHE_BYTES pool: the
+ * pool sweep never evicts them, in any tab (the priority is stored on the
+ * manifest so every tab's sweep sees it). Past this separate cap the least
+ * recently opened pinned root goes first. Configurable per manager
+ * (setCacheLimits / setPersistenceEnabled settings).
+ */
+export const PERSISTENCE_MAX_PINNED_CACHE_BYTES = 300 * 1024 * 1024;
+/**
+ * An UNPINNED root larger than this share of the pool is never stored: one
+ * visit to a big foreign tree would otherwise evict everything else.
+ */
+const PERSISTENCE_MAX_UNPINNED_ROOT_RATIO = 0.5;
+/**
+ * How long after a root is opened its access stamp (manifest lastAccessAt)
+ * is written — one small readwrite transaction per boot, batched across
+ * roots and kept out of the boot restores' way like the sweep.
+ * @internal
+ */
+export const PERSISTENCE_ACCESS_TOUCH_DELAY_MS = 5000;
+
+/**
+ * Eviction class of a persistent root. 'normal' roots share the pool and
+ * are evicted least recently opened first; 'pinned' roots have their own cap
+ * and are never evicted to make room in the pool.
+ */
+export type PersistencePriority = 'normal' | 'pinned';
 const PERSISTENCE_MAX_PRUNABLE_ROOTS = 1000;
 const PERSISTENCE_PRUNE_TARGET_RATIO = 0.8;
 const PERSISTENCE_MAX_CONCURRENT_RESTORES = 4;
@@ -300,6 +328,18 @@ interface PersistedManifest {
   hash: string;
   /** Ordered ranges describing and locating the complete persisted tree. */
   ranges: PersistedRange[];
+  /**
+   * 'pinned' when the root's latest writer selected it as pinned (absent =
+   * normal). Read by every tab's sweep: pinned roots never leave for pool
+   * space.
+   */
+  priority?: 'pinned';
+  /**
+   * When a tab last OPENED the root: restored it from cache or started a
+   * persistent listen on it. The pool evicts by this (least recently opened
+   * first); records without it fall back to updatedAt, a write time.
+   */
+  lastAccessAt?: number;
 }
 
 /** One immutable structured-clone range payload. */
@@ -698,6 +738,26 @@ export class PersistenceManager {
   private db_: Promise<IDBDatabase | null> | null = null;
   /** Roots explicitly selected by the application (keepSynced semantics). */
   private persistentRoots_ = new Map<string, number>();
+  /** Pinned registrations per selected root (a subset of persistentRoots_). */
+  private pinnedRoots_ = new Map<string, number>();
+  private pinnedCacheMaxBytes_ = PERSISTENCE_MAX_PINNED_CACHE_BYTES;
+  /** When this manager first opened each root this session (noteAccess_). */
+  private accessAt_ = new Map<string, number>();
+  /** Roots whose access stamp / priority still has to reach the manifest. */
+  private pendingTouches_ = new Set<string>();
+  private touchTimer_: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * Unpinned roots found larger than the unpinned-root limit this session:
+   * their flushes are skipped without re-planning the tree.
+   */
+  private oversized_ = new Set<string>();
+  /**
+   * Roots whose LAST persistent registration was pinned when it left: the
+   * untrack's final flush still writes under the pinned policy (navigating
+   * away from a pinned root must not demote or drop its last snapshot).
+   * Cleared by the next selection of the root.
+   */
+  private departingPinned_ = new Set<string>();
   /** Active selected roots currently flowing through persistence. */
   private trackedRoots_ = new Set<string>();
   /**
@@ -1020,10 +1080,74 @@ export class PersistenceManager {
     for (const [pathString, count] of selectedRoots) {
       rebound.persistentRoots_.set(pathString, count);
     }
+    rebound.pinnedRoots_ = new Map(this.pinnedRoots_);
+    rebound.pinnedCacheMaxBytes_ = this.pinnedCacheMaxBytes_;
     return rebound;
   }
 
-  setPersistentPath(pathString: string, enabled: boolean): void {
+  /**
+   * Byte caps for the ordinary pool and for pinned roots. Undefined keeps
+   * the current value.
+   */
+  setCacheLimits(limits: {
+    cacheSizeBytes?: number;
+    pinnedCacheSizeBytes?: number;
+  }): void {
+    if (limits.cacheSizeBytes !== undefined) {
+      this.cacheMaxBytes_ = limits.cacheSizeBytes;
+    }
+    if (limits.pinnedCacheSizeBytes !== undefined) {
+      this.pinnedCacheMaxBytes_ = limits.pinnedCacheSizeBytes;
+    }
+  }
+
+  /** Whether any live registration selected this root as pinned. */
+  isPinnedPath(pathString: string): boolean {
+    return this.pinnedRoots_.has(pathString);
+  }
+
+  /** The policy a write of this root follows (see departingPinned_). */
+  private writesPinned_(pathString: string): boolean {
+    return (
+      this.pinnedRoots_.has(pathString) || this.departingPinned_.has(pathString)
+    );
+  }
+
+  setPersistentPath(
+    pathString: string,
+    enabled: boolean,
+    priority: PersistencePriority = 'normal'
+  ): void {
+    if (enabled) {
+      this.departingPinned_.delete(pathString);
+    }
+    if (priority === 'pinned') {
+      const pinned = this.pinnedRoots_.get(pathString) ?? 0;
+      const finalSelection =
+        !enabled && (this.persistentRoots_.get(pathString) ?? 0) <= 1;
+      if (enabled) {
+        this.pinnedRoots_.set(pathString, pinned + 1);
+      } else if (pinned <= 1) {
+        this.pinnedRoots_.delete(pathString);
+        if (finalSelection && pinned === 1) {
+          this.departingPinned_.add(pathString);
+        }
+      } else {
+        this.pinnedRoots_.set(pathString, pinned - 1);
+      }
+      if (!finalSelection && this.pinnedRoots_.has(pathString) !== pinned > 0) {
+        // The root changed class while selected: a pinned root may be stored
+        // whatever its size (re-arm the write a skipped oversized root
+        // never got), and the manifest should carry the new class.
+        if (this.oversized_.delete(pathString)) {
+          this.armWriteWindowIfPending_(pathString);
+        }
+        if (this.trackedRoots_.has(pathString)) {
+          this.pendingTouches_.add(pathString);
+          this.scheduleTouch_();
+        }
+      }
+    }
     const current = this.persistentRoots_.get(pathString) ?? 0;
     if (enabled) {
       this.persistentRoots_.set(pathString, current + 1);
@@ -1046,6 +1170,7 @@ export class PersistenceManager {
   track(pathString: string): void {
     this.trackedRoots_.add(pathString);
     this.ensureWriterLease_(pathString);
+    this.noteAccess_(pathString);
   }
 
   /**
@@ -1453,6 +1578,101 @@ export class PersistenceManager {
     return best;
   }
 
+  /**
+   * Records that this tab opened `pathString` (a persistent listen started,
+   * or a peek restored it) and queues its access stamp — once per root per
+   * manager, so a boot costs one small manifest write per opened root.
+   */
+  private noteAccess_(pathString: string): void {
+    if (this.disposed_ || this.accessAt_.has(pathString)) {
+      return;
+    }
+    this.accessAt_.set(pathString, Date.now());
+    this.pendingTouches_.add(pathString);
+    this.scheduleTouch_();
+  }
+
+  private scheduleTouch_(): void {
+    if (this.touchTimer_ !== null || this.disposed_) {
+      return;
+    }
+    this.touchTimer_ = setTimeout(() => {
+      void this.touchAccess_();
+    }, PERSISTENCE_ACCESS_TOUCH_DELAY_MS);
+    (this.touchTimer_ as { unref?: () => void }).unref?.();
+  }
+
+  /**
+   * Writes the queued access stamps (lastAccessAt, never moved backwards)
+   * and, for roots this manager tracks, their priority into the existing
+   * manifests — one readwrite transaction for all of them. The revision is
+   * untouched, so a concurrent flush's CAS is unaffected, and a flush
+   * carries the stamp forward itself. A root with no manifest yet gets its
+   * stamp from its first flush. Waits for boot restores like the sweep.
+   * @internal
+   */
+  touchAccess_(): Promise<void> {
+    if (this.touchTimer_ !== null) {
+      clearTimeout(this.touchTimer_);
+      this.touchTimer_ = null;
+    }
+    if (this.disposed_ || this.pendingTouches_.size === 0) {
+      return Promise.resolve();
+    }
+    if (this.activeRestoreCount_ > 0 || this.restoreQueue_.length > 0) {
+      this.scheduleTouch_();
+      return Promise.resolve();
+    }
+    const paths = [...this.pendingTouches_];
+    this.pendingTouches_.clear();
+    if (!this.authScopeConfigured_) {
+      // Without a scope no manifest is ours to stamp; the first flush still
+      // writes the in-memory stamp.
+      return Promise.resolve();
+    }
+    return this.withStore_<void>('readwrite', undefined, store => {
+      for (const pathString of paths) {
+        const key = this.key_(pathString);
+        const req = store.get(key);
+        req.onsuccess = () => {
+          const current = (req.result ?? undefined) as
+            | PersistedManifest
+            | undefined;
+          if (
+            !structurallyValidManifest(current) ||
+            current.authScope !== this.authScope_
+          ) {
+            return;
+          }
+          const next: PersistedManifest = { ...current };
+          let changed = false;
+          const at = this.accessAt_.get(pathString) ?? 0;
+          if (
+            typeof current.lastAccessAt !== 'number' ||
+            current.lastAccessAt < at
+          ) {
+            next.lastAccessAt = at;
+            changed = true;
+          }
+          if (this.trackedRoots_.has(pathString)) {
+            const pinned = this.isPinnedPath(pathString);
+            if ((current.priority === 'pinned') !== pinned) {
+              if (pinned) {
+                next.priority = 'pinned';
+              } else {
+                delete next.priority;
+              }
+              changed = true;
+            }
+          }
+          if (changed) {
+            store.put(next, key);
+          }
+        };
+      }
+    });
+  }
+
   private open_(): Promise<IDBDatabase | null> {
     if (this.db_) {
       return this.db_;
@@ -1597,6 +1817,8 @@ export class PersistenceManager {
           {
             expired: boolean;
             updatedAt: number;
+            pinned: boolean;
+            lastAccessAt: number | null;
             estimatedBytes: number;
             revision: string | null;
             liveRangeKeys: Set<string>;
@@ -1607,34 +1829,64 @@ export class PersistenceManager {
           const activeKeys = new Set(
             [...this.trackedRoots_].map(path => this.key_(path))
           );
+          const openedHere = new Map(
+            [...this.accessAt_].map(([path, at]) => [this.key_(path), at])
+          );
+          // Least recently OPENED first: lastAccessAt (merged with this
+          // tab's own unwritten stamps), else the write time.
+          const opened = ([key, d]: [
+            string,
+            { updatedAt: number; lastAccessAt: number | null }
+          ]) =>
+            Math.max(d.lastAccessAt ?? d.updatedAt, openedHere.get(key) ?? 0);
           const live = [...decisions.entries()].filter(([, d]) => !d.expired);
-          let totalBytes = live.reduce(
-            (sum, [, d]) => sum + d.estimatedBytes,
-            0
-          );
-          if (
-            totalBytes <= this.cacheMaxBytes_ &&
-            live.length <= PERSISTENCE_MAX_PRUNABLE_ROOTS
-          ) {
-            return;
-          }
-          const targetBytes =
-            this.cacheMaxBytes_ * PERSISTENCE_PRUNE_TARGET_RATIO;
-          const targetRoots = Math.floor(
-            PERSISTENCE_MAX_PRUNABLE_ROOTS * PERSISTENCE_PRUNE_TARGET_RATIO
-          );
-          const candidates = live
-            .filter(([key]) => !activeKeys.has(key))
-            .sort((a, b) => a[1].updatedAt - b[1].updatedAt);
-          let liveRoots = live.length;
-          for (const [, decision] of candidates) {
-            if (totalBytes <= targetBytes && liveRoots <= targetRoots) {
-              break;
+          const evict = (
+            roots: typeof live,
+            maxBytes: number,
+            targetBytes: number,
+            maxRoots: number,
+            targetRoots: number
+          ) => {
+            let totalBytes = roots.reduce(
+              (sum, [, d]) => sum + d.estimatedBytes,
+              0
+            );
+            if (totalBytes <= maxBytes && roots.length <= maxRoots) {
+              return;
             }
-            decision.expired = true;
-            totalBytes -= decision.estimatedBytes;
-            liveRoots--;
-          }
+            const candidates = roots
+              .filter(([key]) => !activeKeys.has(key))
+              .sort((a, b) => opened(a) - opened(b));
+            let liveRoots = roots.length;
+            for (const [, decision] of candidates) {
+              if (totalBytes <= targetBytes && liveRoots <= targetRoots) {
+                break;
+              }
+              decision.expired = true;
+              totalBytes -= decision.estimatedBytes;
+              liveRoots--;
+            }
+          };
+          // The pool: ordinary roots only — pinned roots neither count
+          // against it nor leave to make room in it.
+          evict(
+            live.filter(([, d]) => !d.pinned),
+            this.cacheMaxBytes_,
+            this.cacheMaxBytes_ * PERSISTENCE_PRUNE_TARGET_RATIO,
+            PERSISTENCE_MAX_PRUNABLE_ROOTS,
+            Math.floor(
+              PERSISTENCE_MAX_PRUNABLE_ROOTS * PERSISTENCE_PRUNE_TARGET_RATIO
+            )
+          );
+          // Pinned roots: their own cap, evicted only down to it (each is
+          // expensive to re-download).
+          evict(
+            live.filter(([, d]) => d.pinned),
+            this.pinnedCacheMaxBytes_,
+            this.pinnedCacheMaxBytes_,
+            Infinity,
+            Infinity
+          );
         };
 
         const settleSuffixed = () => {
@@ -1672,6 +1924,8 @@ export class PersistenceManager {
               | {
                   formatVersion?: unknown;
                   updatedAt?: unknown;
+                  priority?: unknown;
+                  lastAccessAt?: unknown;
                   estimatedBytes?: unknown;
                   revision?: unknown;
                   ranges?: unknown;
@@ -1688,6 +1942,11 @@ export class PersistenceManager {
                 record && typeof record.updatedAt === 'number'
                   ? record.updatedAt
                   : 0,
+              pinned: !!record && record.priority === 'pinned',
+              lastAccessAt:
+                record && typeof record.lastAccessAt === 'number'
+                  ? record.lastAccessAt
+                  : null,
               estimatedBytes:
                 record && typeof record.estimatedBytes === 'number'
                   ? record.estimatedBytes
@@ -2425,6 +2684,9 @@ export class PersistenceManager {
               pathString,
               result ? 'peek-hit' : 'peek-miss'
             );
+            if (result) {
+              this.noteAccess_(pathString);
+            }
             return result === null ? null : result.record;
           }),
         this.operationTimeoutMs_,
@@ -3157,6 +3419,10 @@ export class PersistenceManager {
         entry.relisten
       );
     }
+    if (this.oversized_.has(pathString) && !this.writesPinned_(pathString)) {
+      // Too large to store unpinned (see finishFlush_); not re-planned.
+      return Promise.resolve();
+    }
     const { node, revision, authScope } = entry;
     const prev = this.lastFlush_.get(pathString);
     const now = Date.now();
@@ -3438,6 +3704,28 @@ export class PersistenceManager {
     const { node, revision, authScope } = entry;
     const now = Date.now();
     const key = this.key_(pathString);
+    const estimatedBytes = rebuilt.reduce((sum, range) => sum + range.size, 0);
+    const pinned = this.writesPinned_(pathString);
+    if (
+      !pinned &&
+      estimatedBytes > this.cacheMaxBytes_ * PERSISTENCE_MAX_UNPINNED_ROOT_RATIO
+    ) {
+      // An unpinned root this large would evict most of the pool for a
+      // one-off visit: do not store it, and drop the generation this manager
+      // itself stored earlier (revision-named, so never another writer's).
+      this.oversized_.add(pathString);
+      recordPersistenceEvent(
+        pathString,
+        'skip-oversized',
+        `${estimatedBytes} bytes`
+      );
+      const owned =
+        prev !== undefined && prev.rootNode !== null ? prev.revision : null;
+      this.lastFlush_.delete(pathString);
+      return owned !== null
+        ? this.deleteRecordIfRevision_(pathString, owned)
+        : Promise.resolve();
+    }
 
     interface DirtyRangePlan {
       range: PersistedRange;
@@ -3591,9 +3879,10 @@ export class PersistenceManager {
           // estimatedBytes only needs a consistent-scale byte proxy. Old
           // manifests keep their estimate until content next changes; the
           // mixed sum drifts the sweep budget by at most that scale gap.
-          estimatedBytes: ranges.reduce((sum, range) => sum + range.size, 0),
+          estimatedBytes,
           hash: '',
-          ranges
+          ranges,
+          ...(pinned ? { priority: 'pinned' as const } : {})
         };
         const liveIds = new Set(ranges.map(range => range.recordId));
         const retiredIds = prev
@@ -3654,6 +3943,17 @@ export class PersistenceManager {
                 return;
               }
               const commit = () => {
+                // The access stamp only moves forward: another tab may have
+                // opened the root after this one did.
+                const accessAt = Math.max(
+                  typeof current?.lastAccessAt === 'number'
+                    ? current.lastAccessAt
+                    : 0,
+                  this.accessAt_.get(pathString) ?? 0
+                );
+                if (accessAt > 0) {
+                  manifest.lastAccessAt = accessAt;
+                }
                 for (const recordId of retiredIds) {
                   const remove = store.delete(key + RANGE_KEY_INFIX + recordId);
                   remove.onsuccess = progress;

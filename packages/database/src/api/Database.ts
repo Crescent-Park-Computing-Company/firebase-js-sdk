@@ -692,9 +692,15 @@ export function getPersistedValue(
  * SDKs' setPersistenceEnabled contract); listens attached earlier simply
  * bypass persistence. No-ops where IndexedDB is unavailable.
  *
+ * Passing {@link PersistenceSettings} enables persistence with those cache
+ * sizes.
+ *
  * @public
  */
-export function setPersistenceEnabled(db: Database, enabled: boolean): void {
+export function setPersistenceEnabled(
+  db: Database,
+  enabled: boolean | PersistenceSettings
+): void {
   db = getModularInstance(db);
   db._checkNotDeleted('setPersistenceEnabled');
   if (db._instanceStarted) {
@@ -709,6 +715,9 @@ export function setPersistenceEnabled(db: Database, enabled: boolean): void {
     if (repo.persistence_ === null) {
       repo.persistence_ = new PersistenceManager(repo.repoInfo_.toString());
     }
+    if (typeof enabled === 'object') {
+      repo.persistence_.setCacheLimits(enabled);
+    }
   } else {
     if (repo.persistence_ !== null) {
       repoCancelPendingSeedRestores(repo);
@@ -716,6 +725,23 @@ export function setPersistenceEnabled(db: Database, enabled: boolean): void {
       repo.persistence_ = null;
     }
   }
+}
+
+/**
+ * Cache sizes for {@link setPersistenceEnabled}.
+ * @public
+ */
+export interface PersistenceSettings {
+  /**
+   * Bytes for the ordinary (unpinned) roots together; past it the least
+   * recently opened ones are evicted. Default 100 MiB.
+   */
+  cacheSizeBytes?: number;
+  /**
+   * Bytes for roots listened with `{ persistent: { priority: 'pinned' } }`,
+   * kept separately from the ordinary pool. Default 300 MiB.
+   */
+  pinnedCacheSizeBytes?: number;
 }
 
 /**

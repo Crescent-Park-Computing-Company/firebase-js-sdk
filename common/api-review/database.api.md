@@ -106,7 +106,7 @@ export function limitToLast(limit: number): QueryConstraint;
 // @public
 export interface ListenOptions {
     readonly onlyOnce?: boolean;
-    readonly persistent?: boolean;
+    readonly persistent?: boolean | PersistentListenOptions;
 }
 
 // @public
@@ -203,6 +203,17 @@ export function orderByPriority(): QueryConstraint;
 export function orderByValue(): QueryConstraint;
 
 // @public
+export interface PersistenceSettings {
+    cacheSizeBytes?: number;
+    pinnedCacheSizeBytes?: number;
+}
+
+// @public
+export interface PersistentListenOptions {
+    readonly priority?: 'normal' | 'pinned';
+}
+
+// @public
 export function push(parent: DatabaseReference, value?: unknown): ThenableReference;
 
 // @public
@@ -246,7 +257,7 @@ export function set(ref: DatabaseReference, value: unknown): Promise<void>;
 export function setPersistenceAuthScope(db: Database, scope: string | null): void;
 
 // @public
-export function setPersistenceEnabled(db: Database, enabled: boolean): void;
+export function setPersistenceEnabled(db: Database, enabled: boolean | PersistenceSettings): void;
 
 // @public
 export function setPriority(ref: DatabaseReference, priority: string | number | null): Promise<void>;
