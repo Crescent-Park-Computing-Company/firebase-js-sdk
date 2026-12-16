@@ -34,11 +34,16 @@
 import { expect } from 'chai';
 
 import {
+  CompoundHashBuilder,
+  walkLeafInterval
+} from '../src/core/CompoundHash';
+import {
   PersistenceManager,
   persistenceStats,
   _setWebLocksForTesting
 } from '../src/core/Persistence';
 import { Repo, repoInterrupt, repoResume } from '../src/core/Repo';
+import { getNodeCompoundHash } from '../src/core/ServerCacheSeed';
 import { Node } from '../src/core/snap/Node';
 import { nodeFromJSON } from '../src/core/snap/nodeFromJSON';
 import { Path } from '../src/core/util/Path';
@@ -506,6 +511,130 @@ describe('PersistenceManager multi-tab write economics', () => {
     await expectSelfContainedAndEqual(shared.factory, shared.data, treeA);
     tabA.dispose();
     tabB.dispose();
+  });
+
+  // Compare with a fresh serialization at the ACTUAL boundaries. A blank
+  // hash asks the server to send that range again, even if nothing changed.
+  function expectExactRanges(manager: PersistenceManager, node: Node): void {
+    const hash = manager.relistenCompoundHash(ROOT, node);
+    expect(hash).not.to.equal(undefined);
+    const expected: string[] = [];
+    let start: string[] | null = null;
+    for (const post of hash!.posts) {
+      const end = post === '/' ? [] : post.split('/');
+      const builder = new CompoundHashBuilder(() => false);
+      if (start !== null) {
+        builder.seedBoundary(start);
+      }
+      walkLeafInterval(node, start, end, builder);
+      expect(builder.posts).to.deep.equal([post]);
+      expected.push(builder.hashes[0]);
+      start = end;
+    }
+    const tail = new CompoundHashBuilder(() => false);
+    walkLeafInterval(node, start, null, tail);
+    expect(tail.posts).to.deep.equal([]);
+    expect(hash!.hashes).to.deep.equal([...expected, '']);
+  }
+
+  it('a follower refreshes its hashes after a range merge without writing any records', async () => {
+    _setWebLocksForTesting(makeFakeWebLocks().locks);
+    const puts: string[] = [];
+    const shared = makeFakeIndexedDB({ onPut: key => puts.push(key) });
+    const writer = mkManager(shared.factory, { writeDelay: 60000 });
+    const follower = mkManager(shared.factory, { writeDelay: 60000 });
+    try {
+      writer.track(ROOT);
+      // Rebuilding these equal leaves can exceed the 512-path diff budget.
+      const initial = nodeFromJSON(makeWorkspace()).updateChild(
+        new Path('app-0/children'),
+        nodeFromJSON(Array.from({ length: 640 }, (_, i) => ({ n: i })))
+      );
+      writer.serverCacheUpdated(ROOT_PATH, initial);
+      await writer.flushNow(ROOT);
+      follower.track(ROOT);
+      const restored = (await follower.restoreForListen(ROOT)).record!.node;
+      puts.length = 0;
+      // A range response replaces objects even for unchanged siblings.
+      const next = restored.updateChild(
+        new Path(CHURN_REL),
+        nodeFromJSON('corrected')
+      );
+      const app = next.getImmediateChild('app-0');
+      const merged = next.updateImmediateChild(
+        'app-0',
+        nodeFromJSON(app.val(true))
+      );
+      follower.serverCacheUpdated(ROOT_PATH, merged);
+      await follower.flushNow(ROOT);
+      expectExactRanges(follower, merged);
+      expect(getNodeCompoundHash(merged)).to.deep.equal(
+        follower.relistenCompoundHash(ROOT, merged)
+      );
+      const later = merged.updateImmediateChild('zz', nodeFromJSON('tail'));
+      follower.serverCacheUpdated(ROOT_PATH, later, [['zz']]);
+      await follower.flushNow(ROOT);
+      expectExactRanges(follower, later);
+      // Still a follower: the disk record remains the old generation.
+      expect(puts).to.deep.equal([]);
+      await expectSelfContainedAndEqual(shared.factory, shared.data, initial);
+      writer.dispose();
+      await flushAsync();
+      await follower.flushNow(ROOT);
+      await expectSelfContainedAndEqual(shared.factory, shared.data, later);
+    } finally {
+      writer.dispose();
+      follower.dispose();
+    }
+  });
+
+  it('builds reconnect hashes in a cold follower and releases them with the root', async () => {
+    _setWebLocksForTesting(makeFakeWebLocks().locks);
+    const shared = makeFakeIndexedDB();
+    const writer = mkManager(shared.factory, { writeDelay: 60000 });
+    const follower = mkManager(shared.factory, { writeDelay: 60000 });
+    try {
+      writer.track(ROOT);
+      follower.track(ROOT);
+      const first = nodeFromJSON(makeWorkspace());
+      follower.serverCacheUpdated(ROOT_PATH, first);
+      await follower.flushNow(ROOT);
+      expectExactRanges(follower, first);
+      const second = first.updateChild(
+        new Path(CHURN_REL),
+        nodeFromJSON('new')
+      );
+      follower.serverCacheUpdated(ROOT_PATH, second, [CHURN_REL.split('/')]);
+      const pending = follower.relistenCompoundHash(ROOT, second)!;
+      const blank = pending.hashes.slice(0, -1).filter(h => h === '');
+      expect(blank.length).to.be.within(1, 2);
+      // The flush's first microtask takes the tree. Deliver a second
+      // update while the digest of that tree is still outstanding.
+      const hashing = follower.flushNow(ROOT);
+      await Promise.resolve();
+      const third = second.updateImmediateChild('app-7', nodeFromJSON(null));
+      follower.serverCacheUpdated(ROOT_PATH, third, [['app-7']]);
+      await hashing;
+      expectExactRanges(follower, second);
+      expect(getNodeCompoundHash(third)).to.equal(undefined);
+      expect(
+        follower.relistenCompoundHash(ROOT, third)!.hashes.slice(0, -1)
+      ).to.include('');
+      await follower.flushNow(ROOT);
+      expectExactRanges(follower, third);
+      expect(shared.data.has(MANIFEST_KEY)).to.equal(false);
+      const last = third.updateImmediateChild('z', nodeFromJSON(42));
+      follower.serverCacheUpdated(ROOT_PATH, last, [['z']]);
+      const flushing = follower.flushNow(ROOT);
+      await Promise.resolve();
+      follower.evict(ROOT_PATH);
+      await flushing;
+      expect(getNodeCompoundHash(last)).to.equal(undefined);
+      expect(follower.relistenCompoundHash(ROOT, second)).to.equal(undefined);
+    } finally {
+      writer.dispose();
+      follower.dispose();
+    }
   });
 
   it('lease takeover: survivor adopts the manifest without reading ranges and re-stages once', async () => {
