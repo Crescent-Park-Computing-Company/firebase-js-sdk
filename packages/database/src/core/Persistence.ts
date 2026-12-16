@@ -313,6 +313,23 @@ interface PersistedRangeRecord {
   tree: unknown;
 }
 
+interface RangeSnapshot {
+  rootNode: Node | null;
+  ranges: StableRange[];
+}
+
+interface PendingGeneration {
+  node: Node;
+  revision: string;
+  authScope: string | null;
+  relisten: RelistenState;
+}
+
+/** Shared by successive updates of one live root, never by disk generations. */
+interface RelistenState {
+  baseline?: RangeSnapshot;
+}
+
 /**
  * What this manager knows IndexedDB currently holds for a root — the basis
  * for identity-diff dirty marking and no-op flush skipping. Seeded by a
@@ -324,8 +341,7 @@ interface PersistedRangeRecord {
  * but no diff can be computed against an absent tree — the next flush
  * stages a fresh self-contained generation.
  */
-interface FlushedState {
-  rootNode: Node | null;
+interface FlushedState extends RangeSnapshot {
   revision: string;
   ranges: PersistedRange[];
   storedUpdatedAt: number;
@@ -705,10 +721,7 @@ export class PersistenceManager {
    */
   private changedSinceFlush_ = new Map<string, string[][] | null>();
 
-  private latest_ = new Map<
-    string,
-    { node: Node; revision: string; authScope: string | null }
-  >();
+  private latest_ = new Map<string, PendingGeneration>();
   /**
    * What IndexedDB currently holds per root (see FlushedState) — the basis
    * for identity-diff dirty marking and no-op flushes.
@@ -2656,8 +2669,9 @@ export class PersistenceManager {
 
   /**
    * The compound hash a re-sent listen carries for a tracked root whose live
-   * server cache is no longer the node a restore or flush stamped (any server
-   * update replaces the root Node). It is the baseline generation's ranges
+   * server cache is no longer the node a restore or flush stamped. Followers
+   * advance their own hash baseline without changing the IndexedDB revision.
+   * Between flushes the listen uses the most recent snapshot's ranges
    * with every range the live tree may have changed since blanked, so the
    * server answers with range merges for exactly those. Without it the
    * re-listen falls back to the simple hash: a full-tree SHA-1 on the main
@@ -2679,7 +2693,9 @@ export class PersistenceManager {
     if (this.disposed_) {
       return undefined;
     }
-    const prev = this.lastFlush_.get(pathString);
+    const prev =
+      this.latest_.get(pathString)?.relisten.baseline ??
+      this.lastFlush_.get(pathString);
     if (!prev || prev.rootNode === null || prev.ranges.length === 0) {
       return undefined;
     }
@@ -2753,8 +2769,19 @@ export class PersistenceManager {
       });
       this.changedSinceFlush_.set(pathString, null);
     }
+    // The wire baseline has the same lifetime as this root's live data.
+    // A wholesale replacement must not pin another detached tree here either.
+    const relisten = this.latest_.get(pathString)?.relisten ?? {};
+    if (
+      node.isEmpty() ||
+      (relisten.baseline?.rootNode &&
+        baselineFullyDivorced(relisten.baseline.rootNode, node))
+    ) {
+      relisten.baseline = undefined;
+    }
     this.latest_.set(pathString, {
       node,
+      relisten,
       revision: this.instanceId_ + '-' + (++this.writeCounter_).toString(36),
       authScope: this.authScope_
     });
@@ -3056,6 +3083,53 @@ export class PersistenceManager {
   }
 
   /**
+   * A follower still receives updates, including merges that recreate every
+   * object in a range. Diffing those objects forever against a frozen disk
+   * baseline makes the next listen request the same (or a wider) range.
+   * Advance only this tab's snapshot, on the ordinary coalescing queue.
+   */
+  private async refreshRelistenHashes_(
+    pathString: string,
+    node: Node,
+    state: RelistenState
+  ): Promise<void> {
+    const previous = state.baseline ?? this.lastFlush_.get(pathString);
+    if (
+      node.isEmpty() ||
+      previous?.rootNode === node ||
+      !this.trackedRoots_.has(pathString)
+    ) {
+      return;
+    }
+    try {
+      const ranges = await this.rebuildRanges_(
+        node,
+        previous,
+        undefined,
+        'hash'
+      );
+      // A push during the walk can advance latest_. Publish against the
+      // immutable node we actually hashed, never against that newer node.
+      const latest = this.latest_.get(pathString);
+      if (
+        latest?.relisten !== state ||
+        latest.node.isEmpty() ||
+        baselineFullyDivorced(node, latest.node)
+      ) {
+        return;
+      }
+      state.baseline = { rootNode: node, ranges };
+      stampSeedHashes(node, '', wireCompoundHashFromRanges(ranges));
+    } catch (e) {
+      // Hash maintenance is optional. No disk state was touched; the prior
+      // baseline (or simple hash) remains safe for this listener.
+      if (!(e instanceof FlushObsoleteError)) {
+        recordPersistenceEvent(pathString, 'relisten-hash-error');
+      }
+    }
+  }
+
+  /**
    * One generation: identity-diff against the last known stored tree marks
    * the dirty ranges; only those are re-serialized (between preserved
    * boundary posts), re-hashed, and written under new immutable ids. Clean
@@ -3074,10 +3148,14 @@ export class PersistenceManager {
       return Promise.resolve();
     }
     if (!this.holdsWriterLease_(pathString)) {
-      // Another tab is this root's writer. latest_ keeps the newest tree in
-      // memory; if the lease ever transfers here, the grant callback
-      // re-enters the ordinary write window for this root.
-      return Promise.resolve();
+      // The lease gates storage, not the hash plan for this tab's socket.
+      // Don't consume changedSinceFlush_: it still describes the disk base
+      // if this tab becomes the writer.
+      return this.refreshRelistenHashes_(
+        pathString,
+        entry.node,
+        entry.relisten
+      );
     }
     const { node, revision, authScope } = entry;
     const prev = this.lastFlush_.get(pathString);
@@ -3231,59 +3309,7 @@ export class PersistenceManager {
     // relative to the CURRENT baseline only once.
     const accumulated = this.changedSinceFlush_.get(pathString);
     this.changedSinceFlush_.set(pathString, []);
-    let previousRanges: PersistedRange[] = [];
-    let dirty: boolean[] = [];
-    let tailDirty = false;
-    // An adopted baseline (rootNode null — another writer's committed
-    // manifest) has UNKNOWN content: neither the identity diff nor paths
-    // accumulated against our own chain describe differences from it, and
-    // carrying any of its ranges over unverified would splice two server
-    // snapshots into one stored tree. Stage a fresh full generation; its
-    // revision still CASes against the adopted manifest.
-    if (prev && prev.ranges.length > 0 && prev.rootNode !== null) {
-      const changed =
-        accumulated !== null && accumulated !== undefined
-          ? accumulated
-          : collectChangedSubtreePaths(prev.rootNode, node);
-      previousRanges = prev.ranges;
-      if (changed.length === 0) {
-        dirty = new Array(prev.ranges.length).fill(false);
-      } else {
-        const marked = markDirtyRanges(prev.ranges, changed);
-        dirty = marked.dirty;
-        tailDirty = marked.tailDirty;
-      }
-    }
-
-    // First pass: boundaries/sizes only. It never creates canonical strings
-    // or export payloads, so a first generation cannot retain another full
-    // copy of the root merely to decide its ranges. Drained in bounded
-    // main-thread slices: a whole-root plan (first generation after a cold
-    // boot — every range dirty) is a full leaf walk, and running it
-    // synchronously was a multi-second stall exactly on the boots that must
-    // complete their first flush to escape the cold-reload loop.
-    const planner = new CompoundHashBuilder(
-      fixedSizeSplitStrategy(this.rangeTargetBytes_),
-      true
-    );
-    const planSliced = async (): Promise<StableRange[]> => {
-      const rebuilder = new StableRangeRebuilder(
-        node,
-        previousRanges,
-        dirty,
-        tailDirty,
-        planner,
-        this.rangeTargetBytes_
-      );
-      while (!rebuilder.drainUntil(Date.now() + FLUSH_PLAN_SLICE_MS)) {
-        await yieldMacrotask();
-        if (this.disposed_) {
-          throw new FlushObsoleteError();
-        }
-      }
-      return rebuilder.result();
-    };
-    return planSliced().then(
+    return this.rebuildRanges_(node, prev, accumulated, 'plan').then(
       rebuilt =>
         this.finishFlush_(pathString, entry, prev, accumulated, rebuilt),
       e => {
@@ -3312,6 +3338,88 @@ export class PersistenceManager {
   }
 
   /**
+   * Writers plan lengths only, then digest while staging the matching
+   * payloads. Followers digest directly in the sliced walk, never building
+   * range records or opening a storage transaction.
+   */
+  private async rebuildRanges_(
+    node: Node,
+    prev: RangeSnapshot | undefined,
+    accumulated: string[][] | null | undefined,
+    mode: 'plan' | 'hash'
+  ): Promise<StableRange[]> {
+    let previousRanges: StableRange[] = [];
+    let dirty: boolean[] = [];
+    let tailDirty = false;
+    // An adopted baseline (rootNode null — another writer's committed
+    // manifest) has UNKNOWN content: neither the identity diff nor paths
+    // accumulated against our own chain describe differences from it, and
+    // carrying any of its ranges over unverified would splice two server
+    // snapshots into one stored tree. Stage a fresh full generation; its
+    // revision still CASes against the adopted manifest.
+    if (prev && prev.ranges.length > 0 && prev.rootNode !== null) {
+      const changed =
+        accumulated !== null && accumulated !== undefined
+          ? accumulated
+          : collectChangedSubtreePaths(prev.rootNode, node);
+      previousRanges = prev.ranges;
+      if (changed.length === 0) {
+        dirty = new Array(prev.ranges.length).fill(false);
+      } else {
+        const marked = markDirtyRanges(prev.ranges, changed);
+        dirty = marked.dirty;
+        tailDirty = marked.tailDirty;
+      }
+    }
+
+    const planner = new CompoundHashBuilder(
+      fixedSizeSplitStrategy(this.rangeTargetBytes_),
+      mode === 'plan'
+    );
+    const texts: string[] = [];
+    const digests: string[] = [];
+    if (mode === 'hash') {
+      // Keep at most one slice of completed texts alive, not a second
+      // serialization of the whole root on a cold follower.
+      planner.hashSink = text => texts.push(text);
+    }
+    const rebuilder = new StableRangeRebuilder(
+      node,
+      previousRanges,
+      dirty,
+      tailDirty,
+      planner,
+      this.rangeTargetBytes_
+    );
+    for (;;) {
+      const done = rebuilder.drainUntil(Date.now() + FLUSH_PLAN_SLICE_MS);
+      if (texts.length > 0) {
+        digests.push(...(await digestRangeTexts(texts)));
+        texts.length = 0;
+      }
+      if (done) {
+        break;
+      }
+      await yieldMacrotask();
+      if (this.disposed_) {
+        throw new FlushObsoleteError();
+      }
+    }
+    const ranges = rebuilder.result();
+    if (mode === 'hash') {
+      // The builder only sees rewalked intervals. Clean ranges, which may
+      // still belong to the disk manifest, pass through untouched.
+      let i = 0;
+      for (const range of ranges) {
+        if (range.post === planner.posts[i]) {
+          range.hash = digests[i++];
+        }
+      }
+    }
+    return ranges;
+  }
+
+  /**
    * Second half of a flush: stages the planned dirty ranges and commits the
    * generation. Split from flush_ so the sliced planner can yield between
    * slices without holding the whole body in one closure. `entry` is the
@@ -3322,7 +3430,7 @@ export class PersistenceManager {
    */
   private finishFlush_(
     pathString: string,
-    entry: { node: Node; revision: string; authScope: string | null },
+    entry: PendingGeneration,
     prev: FlushedState | undefined,
     accumulated: string[][] | null | undefined,
     rebuilt: StableRange[]
@@ -3616,6 +3724,7 @@ export class PersistenceManager {
           persistenceStats.rangesHashed += dirtyPlans.length;
           persistenceStats.rangesReused += ranges.length - dirtyPlans.length;
           persistenceStats.writeThroughs++;
+          entry.relisten.baseline = undefined;
           this.lastFlush_.set(pathString, {
             rootNode: node,
             revision,
