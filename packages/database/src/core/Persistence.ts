@@ -782,12 +782,34 @@ export class PersistenceManager {
    * not overwrite an online writer's fresh generation in the CAS-only
    * environment either. Roots stay tracked; trees stay in memory; resume
    * re-acquires and the armed write windows flush whatever was pending.
-   * (Deliberate-offline only: an involuntary network drop hits every tab
-   * on the machine alike — no online follower exists to starve — and the
-   * connection self-reconnects, so leases follow repoInterrupt/repoResume,
-   * not transient socket state.)
+   * (Deliberate-offline only; an involuntary drop that lasts is
+   * connectionLost_, below.)
    */
   private networkSuspended_ = false;
+  /**
+   * The connection's ACTUAL state (setConnected): when it last came up, and
+   * when it went down (both null before the first status). An involuntary
+   * drop does NOT hit every tab alike: a hidden tab delays its reconnect up
+   * to the maximum backoff while visible tabs stay live, and a down holder
+   * never flushes (flushes are driven by new data) yet keeps heartbeating —
+   * so it kept every connected tab's writes refused for as long as it
+   * lived, while the stored record aged out or was swept. A holder down for
+   * a whole lease tick sets connectionLost_: it returns every lease and is
+   * ineligible (exactly like networkSuspended_) until the connection is back.
+   */
+  private connectedSince_: number | null = null;
+  private disconnectedSince_: number | null = null;
+  private connectionLost_ = false;
+  /**
+   * Per tracked root: when it was (re)tracked and when its data last
+   * arrived (any server update or listen certification). A root is LIVE in
+   * this tab once data arrived after both the current connection came up and
+   * the root was tracked; the heartbeat stamp carries it (notLiveSince_).
+   */
+  private rootSync_ = new Map<
+    string,
+    { trackedAt: number; syncedAt: number }
+  >();
   /** One timer for all leases: held → heartbeat, requested → steal check. */
   private leaseTimer_: ReturnType<typeof setInterval> | null = null;
   private heartbeatStore_: HeartbeatStore | null;
@@ -1014,6 +1036,9 @@ export class PersistenceManager {
       this.heartbeatStore_
     );
     rebound.networkSuspended_ = this.networkSuspended_;
+    rebound.connectedSince_ = this.connectedSince_;
+    rebound.disconnectedSince_ = this.disconnectedSince_;
+    rebound.connectionLost_ = this.connectionLost_;
     if (this.authScopeConfigured_) {
       rebound.setAuthScope(scope, this.authScopeConfirmed_);
     }
@@ -1044,6 +1069,9 @@ export class PersistenceManager {
    * tracked roots (and their descendants' updates).
    */
   track(pathString: string): void {
+    if (!this.trackedRoots_.has(pathString)) {
+      this.rootSync_.set(pathString, { trackedAt: Date.now(), syncedAt: 0 });
+    }
     this.trackedRoots_.add(pathString);
     this.ensureWriterLease_(pathString);
   }
@@ -1074,12 +1102,59 @@ export class PersistenceManager {
   }
 
   /**
+   * Follows the connection's ACTUAL state (repoOnConnectStatus; see
+   * connectedSince_). A drop only starts the clock: the first lease tick
+   * that finds the connection down for a whole tick returns every lease
+   * (onLeaseTick_), so a brief blip never moves a lease — each transfer
+   * makes the new holder re-stage the whole root. Coming back re-queues
+   * politely and re-arms the write windows, like resume; the connection has
+   * re-sent its listens by the time it reports up.
+   */
+  setConnected(connected: boolean): void {
+    if (this.disposed_) {
+      return;
+    }
+    if (connected) {
+      this.connectedSince_ = Date.now();
+      this.disconnectedSince_ = null;
+      if (!this.connectionLost_) {
+        return;
+      }
+      this.connectionLost_ = false;
+      for (const pathString of this.trackedRoots_) {
+        this.ensureWriterLease_(pathString);
+        this.armWriteWindowIfPending_(pathString);
+      }
+      return;
+    }
+    // Every failed reconnect attempt reports down again: keep the first.
+    if (this.disconnectedSince_ === null) {
+      this.disconnectedSince_ = Date.now();
+    }
+    this.connectedSince_ = null;
+  }
+
+  /**
+   * When this tab stopped being live for the root, or null while it is live
+   * (connected, and the root's data arrived on this connection since it was
+   * tracked) or before the first connection status (unknown).
+   */
+  private notLiveSince_(pathString: string): number | null {
+    if (this.connectedSince_ === null) {
+      return this.disconnectedSince_;
+    }
+    const sync = this.rootSync_.get(pathString);
+    const anchor = Math.max(this.connectedSince_, sync?.trackedAt ?? 0);
+    return sync !== undefined && sync.syncedAt >= anchor ? null : anchor;
+  }
+
+  /**
    * True when this manager may write the root: it holds the root's writer
    * lease, or leases are unenforceable here (no Web Locks, or the root has
    * no lease entry — the manifest CAS remains the correctness backstop).
    */
   private holdsWriterLease_(pathString: string): boolean {
-    if (this.networkSuspended_) {
+    if (this.networkSuspended_ || this.connectionLost_) {
       // Ineligible, not merely lease-less: with no lease entry the gate
       // would fail OPEN, and an offline tab's adopt-then-restage would
       // overwrite an online writer's fresh generation with stale data.
@@ -1096,9 +1171,19 @@ export class PersistenceManager {
 
   private writeHeartbeat_(pathString: string): void {
     try {
+      // `<ms>|<token>|L` (live) or `|D<ms>` (not live since <ms>); no third
+      // field before the first connection status. Older readers parse only
+      // the leading `<ms>`.
+      const since = this.notLiveSince_(pathString);
+      const liveness =
+        this.connectedSince_ === null && this.disconnectedSince_ === null
+          ? ''
+          : since === null
+          ? '|L'
+          : '|D' + since;
       this.heartbeatStore_?.setItem(
         this.heartbeatKey_(pathString),
-        Date.now() + '|' + this.heartbeatToken_
+        Date.now() + '|' + this.heartbeatToken_ + liveness
       );
     } catch (e) {
       // Storage that exists but THROWS (storage-disabled documents, quota)
@@ -1111,21 +1196,29 @@ export class PersistenceManager {
     }
   }
 
-  private readHeartbeat_(pathString: string): number {
+  private readHeartbeat_(pathString: string): {
+    at: number;
+    notLiveSince: number | null;
+  } {
     try {
       const raw = this.heartbeatStore_?.getItem(this.heartbeatKey_(pathString));
-      // `<ms>|<token>` (and bare `<ms>` from older stamps) both parse.
-      const value =
-        raw === null || raw === undefined
-          ? NaN
-          : Number(String(raw).split('|')[0]);
-      return isNaN(value) ? 0 : value;
+      // `<ms>|<token>|<liveness>`, `<ms>|<token>` and bare `<ms>` (older
+      // stamps) all parse; only an explicit `D<ms>` reports not-live.
+      const parts =
+        raw === null || raw === undefined ? [] : String(raw).split('|');
+      const value = parts.length > 0 ? Number(parts[0]) : NaN;
+      const flag = parts[2] ?? '';
+      const since = flag.startsWith('D') ? Number(flag.slice(1)) : NaN;
+      return {
+        at: isNaN(value) ? 0 : value,
+        notLiveSince: isNaN(since) ? null : since
+      };
     } catch (e) {
       // See writeHeartbeat_: a throwing store is a dead channel, and a
       // reader that cannot see heartbeats must never steal (the tick's
       // null-store guard makes this permanent, not just this tick).
       this.heartbeatStore_ = null;
-      return 0;
+      return { at: 0, notLiveSince: null };
     }
   }
 
@@ -1144,9 +1237,29 @@ export class PersistenceManager {
    * heartbeat, takeover degrades to page death — the documented
    * no-shared-storage mode. The request-time anchor additionally prevents
    * stealing within the staleness budget of first joining the queue.
+   *
+   * A running holder can also be useless: connected but its listen never
+   * delivered the root's data, or down while its own release is late. Its
+   * fresh stamp then says so (`D<since>`), and a follower that IS live for
+   * the root steals once the holder has been not-live for the staleness
+   * budget. A stolen not-live holder cannot steal back: stealing on
+   * liveness requires being live, and the new holder is.
+   *
+   * This tab's own connection is checked first: down for a whole tick, it
+   * returns every lease and stays ineligible until it reconnects
+   * (setConnected), which also stops this timer.
    */
   private onLeaseTick_(): void {
     if (this.disposed_) {
+      return;
+    }
+    const now = Date.now();
+    if (
+      this.disconnectedSince_ !== null &&
+      now - this.disconnectedSince_ >= this.leaseHeartbeatMs_
+    ) {
+      this.connectionLost_ = true;
+      this.releaseAllWriterLeases_();
       return;
     }
     for (const [pathString, lease] of this.writerLeases_) {
@@ -1158,11 +1271,17 @@ export class PersistenceManager {
         return;
       }
       const heartbeat = this.readHeartbeat_(pathString);
-      if (heartbeat <= 0) {
+      if (heartbeat.at <= 0) {
         continue;
       }
-      const freshest = Math.max(heartbeat, lease.requestedAt);
-      if (Date.now() - freshest > this.leaseStaleMs_) {
+      const freshest = Math.max(heartbeat.at, lease.requestedAt);
+      const holderNotLive =
+        heartbeat.notLiveSince !== null &&
+        this.connectedSince_ !== null &&
+        this.notLiveSince_(pathString) === null &&
+        now - Math.max(heartbeat.notLiveSince, lease.requestedAt) >
+          this.leaseStaleMs_;
+      if (now - freshest > this.leaseStaleMs_ || holderNotLive) {
         this.requestWriterLease_(pathString, true);
       }
     }
@@ -1275,10 +1394,9 @@ export class PersistenceManager {
           this.writeHeartbeat_(pathString);
           // Writes for this root were skipped while another tab held its
           // lease; whatever is pending in memory enters the ordinary write
-          // window now. A stale baseline (the old holder committed)
-          // resolves through the flush CAS + adoptCommittedBaseline_,
-          // exactly once.
-          this.armWriteWindowIfPending_(pathString);
+          // window now, after checking the stored generation is still the
+          // one this tab's baseline names (verifyBaselineOnGrant_).
+          this.verifyBaselineOnGrant_(pathString);
           return new Promise<void>(resolve => {
             lease.release = resolve;
           });
@@ -1292,6 +1410,66 @@ export class PersistenceManager {
       // that called track().
       onSettled(true);
     }
+  }
+
+  /**
+   * A new holder cannot trust its baseline: the previous holder may have
+   * committed since, or the stored record may be gone (another tab's sweep
+   * evicts roots that tab does not track). flush_ skips a tree identical to
+   * its baseline for PERSISTENCE_REFRESH_AGE_MS without reading storage, so
+   * a missing record would stay missing until new data arrived. One
+   * manifest read per grant, inside the root's queue: a match keeps the
+   * baseline. Otherwise the stored state (or its absence) is adopted, and
+   * the pending tree is written in the next window when the slot is empty
+   * or the tree has changes the baseline lacks; a tree with no new data is
+   * never written over another existing generation (that one may be newer).
+   */
+  private verifyBaselineOnGrant_(pathString: string): void {
+    if (!this.lastFlush_.has(pathString)) {
+      this.armWriteWindowIfPending_(pathString);
+      return;
+    }
+    const key = this.key_(pathString);
+    void this.enqueue_(pathString, () =>
+      this.withStore_<PersistedManifest | null | 'failed'>(
+        'readonly',
+        'failed',
+        (store, done) => {
+          const req = store.get(key);
+          req.onsuccess = () => {
+            done((req.result as PersistedManifest | undefined) ?? null);
+          };
+        }
+      ).then(stored => {
+        if (this.disposed_ || !this.holdsWriterLease_(pathString)) {
+          return;
+        }
+        const baseline = this.lastFlush_.get(pathString);
+        const latest = this.latest_.get(pathString);
+        if (
+          stored === 'failed' ||
+          (baseline !== undefined &&
+            structurallyValidManifest(stored) &&
+            stored.revision === baseline.revision &&
+            stored.authScope === this.authScope_)
+        ) {
+          this.armWriteWindowIfPending_(pathString);
+          return;
+        }
+        const pendingChanges =
+          latest !== undefined &&
+          (baseline === undefined || latest.node !== baseline.rootNode);
+        const rearm = stored === null || pendingChanges;
+        if (!rearm && latest !== undefined) {
+          // The pending tree is the old baseline itself: drop it, or a
+          // window armed earlier (reconnect, pagehide) would write it over
+          // the adopted generation. An update landing from here on is a
+          // new entry and writes normally.
+          this.latest_.delete(pathString);
+        }
+        return this.adoptCommittedBaseline_(pathString, rearm);
+      })
+    );
   }
 
   private writerLeaseName_(pathString: string): string {
@@ -1315,7 +1493,10 @@ export class PersistenceManager {
     try {
       const key = this.heartbeatKey_(pathString);
       const raw = store.getItem(key);
-      if (typeof raw === 'string' && raw.endsWith('|' + this.heartbeatToken_)) {
+      if (
+        typeof raw === 'string' &&
+        raw.split('|')[1] === this.heartbeatToken_
+      ) {
         store.removeItem(key);
       }
     } catch (e) {
@@ -2726,10 +2907,15 @@ export class PersistenceManager {
    * identity diff.
    */
   serverCacheUpdated(path: Path, node: Node, changedPaths?: string[][]): void {
+    const pathString = path.toString();
+    const sync = this.rootSync_.get(pathString);
+    if (sync !== undefined && this.trackedRoots_.has(pathString)) {
+      // Liveness (notLiveSince_): data or a certification for the root.
+      sync.syncedAt = Date.now();
+    }
     if (this.disposed_ || !this.authScopeConfigured_) {
       return;
     }
-    const pathString = path.toString();
     if (!this.trackedRoots_.has(pathString)) {
       return;
     }
@@ -3031,7 +3217,10 @@ export class PersistenceManager {
    * between attempts (the multi-tab thrash the write leases exist to
    * prevent, kept bounded here for lease-less environments too).
    */
-  private adoptCommittedBaseline_(pathString: string): Promise<void> {
+  private adoptCommittedBaseline_(
+    pathString: string,
+    rearm = true
+  ): Promise<void> {
     const key = this.key_(pathString);
     return this.withStore_<PersistedManifest | null>(
       'readonly',
@@ -3078,7 +3267,11 @@ export class PersistenceManager {
       // the tree and lease alive past untrack (this matches the pre-lease
       // behavior, whose drain retry always found latest_ already released).
       this.flushPending_.delete(pathString);
-      this.armWriteWindowIfPending_(pathString);
+      // False only from a grant whose tree has no new data while another
+      // generation is stored (verifyBaselineOnGrant_).
+      if (rearm) {
+        this.armWriteWindowIfPending_(pathString);
+      }
     });
   }
 

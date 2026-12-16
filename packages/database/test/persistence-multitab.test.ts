@@ -1418,6 +1418,415 @@ describe('PersistenceManager multi-tab write economics', () => {
     manager.dispose();
   });
 
+  // ── the writer lease follows a live connection ───────────────────────────
+  // A holder whose connection is down receives no data, so it never flushes
+  // (flushes are driven by new data) — yet it kept heartbeating, so every
+  // connected tab was refused the write while the stored record aged out.
+  const leaseOf = (manager: PersistenceManager): string | undefined =>
+    (
+      manager as unknown as { writerLeases_: Map<string, { state: string }> }
+    ).writerLeases_.get(ROOT)?.state;
+  const waitFor = async (predicate: () => boolean, ms = 2000) => {
+    const deadline = Date.now() + ms;
+    while (!predicate() && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    await flushAsync(4);
+    expect(predicate()).to.equal(true, 'condition not reached in ' + ms + 'ms');
+  };
+  const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+  it('a holder whose connection stays down hands the lease to a connected follower, which persists; reconnecting re-queues politely', async () => {
+    const fakeLocks = makeFakeWebLocks();
+    _setWebLocksForTesting(fakeLocks.locks);
+    const shared = makeFakeIndexedDB();
+    const store = makeFakeHeartbeatStore();
+
+    const tabA = mkManager(shared.factory, { heartbeatMs: 20, store });
+    tabA.setConnected(true);
+    tabA.track(ROOT);
+    let treeA: Node = nodeFromJSON(makeWorkspace());
+    tabA.serverCacheUpdated(ROOT_PATH, treeA, undefined);
+    await tabA.flushNow(ROOT);
+    await flushAsync();
+    const gen1 = (shared.data.get(MANIFEST_KEY) as { revision: string })
+      .revision;
+    expect(leaseOf(tabA)).to.equal('held');
+
+    const tabB = mkManager(shared.factory, { heartbeatMs: 20, store });
+    tabB.setConnected(true);
+    tabB.track(ROOT);
+    let treeB: Node = (await tabB.restoreForListen(ROOT)).record!.node;
+    tabB.serverCacheUpdated(ROOT_PATH, treeB, []); // listen certification
+    expect(leaseOf(tabB)).to.equal('requested');
+
+    // A's connection drops and stays down (a hidden tab backs its reconnect
+    // off to the maximum delay). Its JavaScript keeps running.
+    tabA.setConnected(false);
+    await waitFor(() => leaseOf(tabB) === 'held');
+    expect(leaseOf(tabA)).to.equal(undefined, 'a down tab queues nothing');
+    const grantsAfterHandoff = fakeLocks.holders.get(LOCK);
+
+    // B persists server state A never saw.
+    treeB = treeB.updateChild(new Path(CHURN_REL), nodeFromJSON('live-b'));
+    tabB.serverCacheUpdated(ROOT_PATH, treeB, [CHURN_REL.split('/')]);
+    await tabB.flushNow(ROOT);
+    await flushAsync();
+    const gen2 = (shared.data.get(MANIFEST_KEY) as { revision: string })
+      .revision;
+    expect(gen2).to.not.equal(gen1);
+    await expectSelfContainedAndEqual(shared.factory, shared.data, treeB);
+
+    // The down tab is ineligible, not merely lease-less.
+    const writeThroughs0 = persistenceStats.writeThroughs;
+    treeA = treeA.updateChild(new Path(CHURN_REL), nodeFromJSON('stale-a'));
+    tabA.serverCacheUpdated(ROOT_PATH, treeA, [CHURN_REL.split('/')]);
+    await tabA.flushNow(ROOT);
+    await flushAsync(6);
+    expect(persistenceStats.writeThroughs).to.equal(writeThroughs0);
+
+    // A reconnects and its listen delivers data: it re-queues behind B and
+    // never steals back (B is live and heartbeating).
+    tabA.setConnected(true);
+    tabA.serverCacheUpdated(ROOT_PATH, treeB, []);
+    await sleep(150);
+    await flushAsync();
+    expect(leaseOf(tabA)).to.equal('requested');
+    expect(leaseOf(tabB)).to.equal('held');
+    expect(fakeLocks.holders.get(LOCK)).to.equal(
+      grantsAfterHandoff,
+      'no lease movement after the reconnect'
+    );
+    expect(
+      (shared.data.get(MANIFEST_KEY) as { revision: string }).revision
+    ).to.equal(gen2);
+    tabA.dispose();
+    tabB.dispose();
+  });
+
+  it('a connection blip shorter than a lease tick never moves the lease', async () => {
+    const fakeLocks = makeFakeWebLocks();
+    _setWebLocksForTesting(fakeLocks.locks);
+    const shared = makeFakeIndexedDB();
+    const store = makeFakeHeartbeatStore();
+    const tabA = mkManager(shared.factory, { heartbeatMs: 150, store });
+    tabA.setConnected(true);
+    tabA.track(ROOT);
+    tabA.serverCacheUpdated(
+      ROOT_PATH,
+      nodeFromJSON(makeWorkspace()),
+      undefined
+    );
+    await flushAsync();
+    const tabB = mkManager(shared.factory, { heartbeatMs: 150, store });
+    tabB.setConnected(true);
+    tabB.track(ROOT);
+    await flushAsync();
+    expect(leaseOf(tabA)).to.equal('held');
+
+    for (let i = 0; i < 4; i++) {
+      tabA.setConnected(false);
+      tabA.setConnected(false); // a failed reconnect attempt reports again
+      await flushAsync(1);
+      tabA.setConnected(true);
+      await sleep(100);
+    }
+    expect(leaseOf(tabA)).to.equal('held');
+    expect(leaseOf(tabB)).to.equal('requested');
+    expect(fakeLocks.holders.get(LOCK)).to.equal(1, 'one grant only');
+    tabA.dispose();
+    tabB.dispose();
+  });
+
+  it('a live follower steals from a running holder whose stamp says it is not live; the old holder never steals back', async () => {
+    const fakeLocks = makeFakeWebLocks();
+    _setWebLocksForTesting(fakeLocks.locks);
+    const shared = makeFakeIndexedDB();
+    const store = makeFakeHeartbeatStore();
+
+    // A is connected and heartbeating, but its listen never delivered the
+    // root's data on this connection (a wedged listen): its stamp says
+    // `D<since>`. The plain staleness rule can never fire — A stamps every
+    // 20ms.
+    const tabA = mkManager(shared.factory, {
+      heartbeatMs: 20,
+      staleMs: 150,
+      store
+    });
+    tabA.setConnected(true);
+    tabA.track(ROOT);
+    await flushAsync();
+    expect(leaseOf(tabA)).to.equal('held');
+    await sleep(30);
+    expect(
+      store.data.get('firebase-database-persistence-writer|test-repo|' + ROOT)
+    ).to.match(/\|D\d+$/);
+
+    const tabB = mkManager(shared.factory, {
+      heartbeatMs: 20,
+      staleMs: 150,
+      store
+    });
+    tabB.setConnected(true);
+    tabB.track(ROOT);
+    const treeB = nodeFromJSON(makeWorkspace());
+    tabB.serverCacheUpdated(ROOT_PATH, treeB, undefined);
+    await waitFor(() => leaseOf(tabB) === 'held');
+    await waitFor(() => shared.data.has(MANIFEST_KEY));
+    await expectSelfContainedAndEqual(shared.factory, shared.data, treeB);
+    const grants = fakeLocks.holders.get(LOCK);
+
+    // A re-queued politely and, not being live, never steals back.
+    await sleep(400);
+    await flushAsync();
+    expect(leaseOf(tabA)).to.equal('requested');
+    expect(leaseOf(tabB)).to.equal('held');
+    expect(fakeLocks.holders.get(LOCK)).to.equal(grants);
+    tabA.dispose();
+    tabB.dispose();
+  });
+
+  it('a live holder is never stolen from by liveness, even by a follower whose data is newer', async () => {
+    const fakeLocks = makeFakeWebLocks();
+    _setWebLocksForTesting(fakeLocks.locks);
+    const shared = makeFakeIndexedDB();
+    const store = makeFakeHeartbeatStore();
+    const tabA = mkManager(shared.factory, {
+      heartbeatMs: 20,
+      staleMs: 150,
+      store
+    });
+    tabA.setConnected(true);
+    tabA.track(ROOT);
+    tabA.serverCacheUpdated(
+      ROOT_PATH,
+      nodeFromJSON(makeWorkspace()),
+      undefined
+    );
+    await flushAsync();
+    // A's data is old by now; B boots later and its data is fresh. Data age
+    // alone says nothing about a quiet root, so B must not steal.
+    await sleep(120);
+    const tabB = mkManager(shared.factory, {
+      heartbeatMs: 20,
+      staleMs: 150,
+      store
+    });
+    tabB.setConnected(true);
+    tabB.track(ROOT);
+    tabB.serverCacheUpdated(
+      ROOT_PATH,
+      nodeFromJSON(makeWorkspace()),
+      undefined
+    );
+    await sleep(500);
+    await flushAsync();
+    expect(leaseOf(tabA)).to.equal('held');
+    expect(leaseOf(tabB)).to.equal('requested');
+    expect(fakeLocks.holders.get(LOCK)).to.equal(1);
+    tabA.dispose();
+    tabB.dispose();
+  });
+
+  it('a re-granted holder rewrites its record when it vanished, without new data; it never rewrites an unchanged tree over another generation', async () => {
+    const fakeLocks = makeFakeWebLocks();
+    _setWebLocksForTesting(fakeLocks.locks);
+    const shared = makeFakeIndexedDB();
+    const workspace = nodeFromJSON(makeWorkspace());
+
+    // A writes G1 and keeps it as its baseline AND its latest tree (the
+    // stuck holder's state in the field: nothing pending, last flush old).
+    // A then loses the lease to B, the record is damaged, B leaves, and A
+    // is granted again with no new data.
+    const regrant = async (
+      damage: (() => void) | null
+    ): Promise<{ wrote: boolean; tabA: PersistenceManager }> => {
+      const tabA = mkManager(shared.factory, { heartbeatMs: 20 });
+      tabA.setConnected(true);
+      tabA.track(ROOT);
+      tabA.serverCacheUpdated(ROOT_PATH, workspace, undefined);
+      await tabA.flushNow(ROOT);
+      await flushAsync();
+      const tabB = mkManager(shared.factory, { heartbeatMs: 20 });
+      tabB.setConnected(true);
+      tabB.track(ROOT); // no tree: B never writes
+      tabA.setConnected(false);
+      await waitFor(() => leaseOf(tabB) === 'held');
+      damage?.();
+      const before = shared.data.get(MANIFEST_KEY) as
+        | { revision: string }
+        | undefined;
+      const writeThroughs0 = persistenceStats.writeThroughs;
+      tabA.setConnected(true);
+      tabB.dispose();
+      await waitFor(() => leaseOf(tabA) === 'held');
+      await sleep(30);
+      await flushAsync(30);
+      const after = shared.data.get(MANIFEST_KEY) as
+        | { revision: string }
+        | undefined;
+      return {
+        wrote:
+          persistenceStats.writeThroughs !== writeThroughs0 ||
+          after?.revision !== before?.revision,
+        tabA
+      };
+    };
+    const clear = () => {
+      for (const key of [...shared.data.keys()]) {
+        if (key === MANIFEST_KEY || key.startsWith(MANIFEST_KEY + '#')) {
+          shared.data.delete(key);
+        }
+      }
+    };
+
+    // 1. Intact record: the grant reads the manifest and writes nothing.
+    const intact = await regrant(null);
+    expect(intact.wrote).to.equal(false, 'a matching record is not rewritten');
+    intact.tabA.dispose();
+
+    // 2. The record vanished (another tab's sweep evicted it): rewritten.
+    clear();
+    const vanished = await regrant(clear);
+    expect(vanished.wrote).to.equal(true);
+    await expectSelfContainedAndEqual(shared.factory, shared.data, workspace);
+    vanished.tabA.dispose();
+
+    // 3. Another generation is stored: A's unchanged tree may be older, so
+    //    A only adopts it; A's next real update stages a full generation.
+    clear();
+    const replaced = await regrant(() => {
+      const manifest = shared.data.get(MANIFEST_KEY) as Record<string, unknown>;
+      shared.data.set(MANIFEST_KEY, { ...manifest, revision: 'other-tab-9' });
+    });
+    expect(replaced.wrote).to.equal(false);
+    const next = workspace.updateChild(
+      new Path(CHURN_REL),
+      nodeFromJSON('after-regrant')
+    );
+    replaced.tabA.serverCacheUpdated(ROOT_PATH, next, [CHURN_REL.split('/')]);
+    await replaced.tabA.flushNow(ROOT);
+    await flushAsync(30);
+    expect(
+      (shared.data.get(MANIFEST_KEY) as { revision: string }).revision
+    ).to.not.equal('other-tab-9');
+    await expectSelfContainedAndEqual(shared.factory, shared.data, next);
+    replaced.tabA.dispose();
+  });
+
+  it('a reconnected follower whose root is not yet certified on the new connection never writes its old baseline over a newer generation', async () => {
+    const fakeLocks = makeFakeWebLocks();
+    _setWebLocksForTesting(fakeLocks.locks);
+    const shared = makeFakeIndexedDB();
+    const tabA = mkManager(shared.factory, { heartbeatMs: 20 });
+    tabA.setConnected(true);
+    tabA.track(ROOT);
+    let treeA: Node = nodeFromJSON(makeWorkspace());
+    tabA.serverCacheUpdated(ROOT_PATH, treeA, undefined);
+    await tabA.flushNow(ROOT);
+    await flushAsync();
+
+    // B restores G1 and its listen certifies it on connection C1.
+    const tabB = mkManager(shared.factory, { heartbeatMs: 20 });
+    tabB.setConnected(true);
+    tabB.track(ROOT);
+    const g1 = (await tabB.restoreForListen(ROOT)).record!.node;
+    tabB.serverCacheUpdated(ROOT_PATH, g1, []);
+
+    // B's connection drops long enough to lose eligibility; A commits G2.
+    tabB.setConnected(false);
+    await waitFor(() => leaseOf(tabB) === undefined);
+    treeA = treeA.updateChild(new Path(CHURN_REL), nodeFromJSON('g2'));
+    tabA.serverCacheUpdated(ROOT_PATH, treeA, [CHURN_REL.split('/')]);
+    await tabA.flushNow(ROOT);
+    await flushAsync();
+    const g2 = (shared.data.get(MANIFEST_KEY) as { revision: string }).revision;
+
+    // B reconnects (C2) and is granted before its listen answers.
+    tabB.setConnected(true);
+    tabA.dispose();
+    await waitFor(() => leaseOf(tabB) === 'held');
+    await sleep(30);
+    await flushAsync(30);
+    expect(
+      (shared.data.get(MANIFEST_KEY) as { revision: string }).revision
+    ).to.equal(g2, 'an uncertified baseline must not be written');
+    await expectSelfContainedAndEqual(shared.factory, shared.data, treeA);
+    tabB.dispose();
+  });
+
+  it('a reconnected holder with an unchanged tree never writes it over a newer generation, even from a window armed before the grant', async () => {
+    const fakeLocks = makeFakeWebLocks();
+    _setWebLocksForTesting(fakeLocks.locks);
+    const shared = makeFakeIndexedDB();
+    // A writes G1; its latest tree stays G1 (nothing pending).
+    const tabA = mkManager(shared.factory, { heartbeatMs: 20 });
+    tabA.setConnected(true);
+    tabA.track(ROOT);
+    const g1: Node = nodeFromJSON(makeWorkspace());
+    tabA.serverCacheUpdated(ROOT_PATH, g1, undefined);
+    await tabA.flushNow(ROOT);
+    await flushAsync();
+
+    // A goes down; B takes the lease and stores a newer G2.
+    const tabB = mkManager(shared.factory, { heartbeatMs: 20 });
+    tabB.setConnected(true);
+    tabB.track(ROOT);
+    tabA.setConnected(false);
+    await waitFor(() => leaseOf(tabB) === 'held');
+    const g2 = g1.updateChild(new Path(CHURN_REL), nodeFromJSON('g2'));
+    tabB.serverCacheUpdated(ROOT_PATH, g2, undefined);
+    await tabB.flushNow(ROOT);
+    await flushAsync();
+    const g2Revision = (shared.data.get(MANIFEST_KEY) as { revision: string })
+      .revision;
+
+    // A reconnects (which arms its write window) and is granted before its
+    // listen answers; then a lifecycle flush fires too.
+    tabA.setConnected(true);
+    tabB.dispose();
+    await waitFor(() => leaseOf(tabA) === 'held');
+    await sleep(30);
+    await flushAsync(30);
+    await tabA.flushNow(ROOT);
+    await flushAsync(30);
+    expect(
+      (shared.data.get(MANIFEST_KEY) as { revision: string }).revision
+    ).to.equal(g2Revision, 'the unchanged G1 tree must not overwrite G2');
+    await expectSelfContainedAndEqual(shared.factory, shared.data, g2);
+
+    // Fresh server data still writes, as a full generation.
+    const g3 = g2.updateChild(new Path(CHURN_REL), nodeFromJSON('g3'));
+    tabA.serverCacheUpdated(ROOT_PATH, g3, [CHURN_REL.split('/')]);
+    await tabA.flushNow(ROOT);
+    await flushAsync(30);
+    await expectSelfContainedAndEqual(shared.factory, shared.data, g3);
+    tabA.dispose();
+  });
+
+  it('heartbeat stamps carry liveness and stay readable by the old parser; a clean release still removes only its own stamp', async () => {
+    const fakeLocks = makeFakeWebLocks();
+    _setWebLocksForTesting(fakeLocks.locks);
+    const shared = makeFakeIndexedDB();
+    const store = makeFakeHeartbeatStore();
+    const KEY = 'firebase-database-persistence-writer|test-repo|' + ROOT;
+    const tab = mkManager(shared.factory, { heartbeatMs: 20, store });
+    tab.track(ROOT);
+    await flushAsync();
+    // Before any connection status: the stamp is exactly the old format.
+    expect(store.data.get(KEY)).to.match(/^\d+\|[a-z0-9]+$/);
+    tab.setConnected(true);
+    tab.serverCacheUpdated(ROOT_PATH, nodeFromJSON({ a: 1 }), undefined);
+    await sleep(30);
+    const live = store.data.get(KEY)!;
+    expect(live).to.match(/^\d+\|[a-z0-9]+\|L$/);
+    expect(Number(live.split('|')[0])).to.be.greaterThan(0); // old parser
+    tab.untrack(ROOT);
+    await flushAsync(10);
+    expect(store.data.has(KEY)).to.equal(false, 'own stamp removed');
+    tab.dispose();
+  });
+
   it('a flush already staging when the tab goes offline cannot commit its manifest', async () => {
     // The eligibility gate at flush entry runs BEFORE async staging.
     // goOffline() (synchronous user code) can land mid-staging; the commit

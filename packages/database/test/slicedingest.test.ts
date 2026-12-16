@@ -258,11 +258,17 @@ describe('sliced full-root push ingestion', () => {
         stopListening: () => {}
       }),
       persistedUpdates_: [] as Array<{ path: string; precise: string }>,
+      connectStatuses_: [] as boolean[],
       persistence_: {
         isPersistentPath: (p: string) => p === rootPath,
         trackedRootFor: (p: string) =>
           p === rootPath || p.startsWith(rootPath + '/') ? rootPath : null,
         serverCacheUpdated: () => {},
+        setConnected: (connected: boolean) => {
+          (repo as unknown as Record<string, boolean[]>)[
+            'connectStatuses_'
+          ].push(connected);
+        },
         track: () => {},
         untrack: () => {},
         evict: () => {},
@@ -1098,6 +1104,16 @@ describe('sliced full-root push ingestion', () => {
     const cache = syncTreeGetCompleteServerCache(syncTree, new Path(rootPath));
     expect(cache).to.not.equal(null);
     expect(cache!.equals(nodeFromJSON(payload))).to.equal(true);
+  });
+
+  it('connection status flips reach persistence (writer eligibility follows the live connection)', () => {
+    const { repo } = makeIngestHarness('/users/alice');
+    repoOnConnectStatusForTest(repo, true);
+    repoOnConnectStatusForTest(repo, false);
+    repoOnConnectStatusForTest(repo, true);
+    expect(
+      (repo as unknown as Record<string, boolean[]>)['connectStatuses_']
+    ).to.deep.equal([true, false, true]);
   });
 
   it('a disconnect mid-pump applies onDisconnect writes AFTER the buffered push (wire order)', async () => {
